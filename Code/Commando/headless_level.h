@@ -30,6 +30,9 @@ public:
         Matrix3D Transform{true};
     };
 
+    enum class BuildingDefense { Obelisk, AdvancedGuardTower };
+    enum class BuildingWeapon { Obelisk, GuardGun, GuardMissile };
+
     struct Building {
         std::uint32_t FactoryId = 0;
         int Id = 0;
@@ -48,6 +51,7 @@ public:
         unsigned MCTSkin = 0;
         float DamagePoints = 0;
         float DeathPoints = 0;
+        std::optional<BuildingDefense> DefenseScript;
     };
 
     struct VehicleWeaponAxis {
@@ -92,6 +96,8 @@ public:
         float SightArc = 0;
         bool SightDownMuzzle = false;
         std::optional<StationaryDefense> DefenseScript;
+        std::optional<std::size_t> ParentBuilding;
+        BuildingWeapon Role = BuildingWeapon::GuardGun;
     };
 
     struct StaticObject {

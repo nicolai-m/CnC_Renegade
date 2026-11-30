@@ -11,6 +11,7 @@
 #include "buildingstate.h"
 #include "colmath.h"
 #include "coltype.h"
+#include "combatchunkid.h"
 #include "connect.h"
 #include "control.h"
 #include "headless_collision.h"
@@ -48,10 +49,10 @@ constexpr int TeamMineLimit = 30; // C4GameObj::Maintain_C4_Limit excludes timed
 constexpr double ProximityCheckInterval = 0.25; // C4GameObj::Think.
 constexpr float ChargeHitRadius = 0.25f; // Approximate the bounding volume of the stock C4 models.
 
-int Building_State(const HeadlessLevel::Building &building, float health)
+int Building_State(const HeadlessLevel::Building &building, float health, bool powered)
 {
     return BuildingStateClass::Compose_State(
-        BuildingStateClass::Percentage_To_Health_State(100.0f * health / building.HealthMax), building.Powered);
+        BuildingStateClass::Percentage_To_Health_State(100.0f * health / building.HealthMax), powered);
 }
 
 Vector2 Left_Of(const Vector2 &forward)
@@ -260,7 +261,7 @@ void HeadlessPlayerSession::Initialize_Map_Objects()
             continue;
         }
         Buildings[index] = {Allocate_Network_Object(), def.Health, Headless_Armor_Index(*Armor, def.SkinSaveId),
-            Headless_Armor_Index(*Armor, def.ShieldSaveId), Building_State(def, def.Health), false};
+            Headless_Armor_Index(*Armor, def.ShieldSaveId), Building_State(def, def.Health, def.Powered), false, def.Powered};
     }
     for (const auto &vehicle : level.Vehicles()) {
         Vehicles.push_back({vehicle.Health > 0 ? Allocate_Network_Object() : 0, vehicle.PlayerType,
@@ -277,6 +278,14 @@ void HeadlessPlayerSession::Initialize_Map_Objects()
                 state.Weapon = weapon->second;
                 if (vehicle.DefenseScript && state.Weapon->PrimaryFire && state.Weapon->PrimaryFire->Bullet) {
                     state.Defense.emplace();
+                    if (vehicle.ParentBuilding) {
+                        auto &building = Buildings[*vehicle.ParentBuilding];
+                        if (vehicle.Role == HeadlessLevel::BuildingWeapon::GuardMissile) {
+                            building.MissileLauncher = Vehicles.size() - 1;
+                        } else if (vehicle.Role == HeadlessLevel::BuildingWeapon::Obelisk) {
+                            building.ChargeEffect = Allocate_Network_Object();
+                        }
+                    }
                 }
             }
         }
@@ -295,8 +304,12 @@ void HeadlessPlayerSession::Introduce_Map_Objects(int recipient)
         }
         Send_Building(index, recipient, NetworkObjectClass::BIT_CREATION);
         // The client imports the create packet's animation state before the defense fields.
-        if (Buildings[index].State != Building_State(definitions[index], definitions[index].HealthMax)) {
+        if (Buildings[index].State != Building_State(definitions[index], definitions[index].HealthMax,
+                Buildings[index].Powered)) {
             Send_Building(index, recipient, NetworkObjectClass::BIT_RARE);
+        }
+        if (Buildings[index].ChargeEffect) {
+            Send_Obelisk_Charge(index, recipient, NetworkObjectClass::BIT_CREATION);
         }
     }
     for (std::size_t index = 0; index < Vehicles.size(); ++index) {
@@ -329,6 +342,9 @@ void HeadlessPlayerSession::End_Combat()
     }
     Charges.clear();
     Bullets.clear();
+    for (std::size_t index = 0; index < Buildings.size(); ++index) {
+        Set_Obelisk_Charge(index, false);
+    }
     for (auto &[id, peer] : Peers) {
         Release_Occupant(id, peer);
         if (peer.Burn) {
@@ -346,6 +362,9 @@ void HeadlessPlayerSession::Clear_Map_Objects()
     for (const auto &building : Buildings) {
         if (building.ObjectId != 0) {
             Send_Map_Object_Deletion(building.ObjectId);
+        }
+        if (building.ChargeEffect) {
+            Send_Map_Object_Deletion(building.ChargeEffect);
         }
     }
     Buildings.clear();
@@ -741,9 +760,18 @@ void HeadlessPlayerSession::Advance_Vehicle_Weapon(std::size_t index, HeadlessSi
     }
     if (vehicle.Defense) {
         const auto seconds = std::chrono::duration<float>(elapsed).count();
-        Advance_Stationary_Defense(index, seconds);
+        if (Simulation.Map_Collision().Level().Vehicles()[index].ParentBuilding) {
+            Advance_Building_Weapon(index, seconds);
+        } else {
+            Advance_Stationary_Defense(index, seconds);
+        }
         Advance_Weapon(*vehicle.Weapon, vehicle.WeaponAction, seconds, Vehicle_Triggers(vehicle, nullptr), false,
             [&](const HeadlessFireMode &mode, bool primary) {
+                const auto &definition = Simulation.Map_Collision().Level().Vehicles()[index];
+                if (definition.ParentBuilding && definition.Role == HeadlessLevel::BuildingWeapon::Obelisk) {
+                    // An instant beam can kill before the next periodic client update.
+                    vehicle.Defense->ReplicateBeamRemaining = 0.2f;
+                }
                 Fire_Vehicle_Bullet(index, vehicle.ObjectId, vehicle.Target, *mode.Bullet, primary);
             });
         return;
@@ -795,7 +823,8 @@ std::optional<Vector3> HeadlessPlayerSession::Defense_Bullseye(const DefenseTarg
     return std::nullopt;
 }
 
-std::optional<HeadlessPlayerSession::DefenseTarget> HeadlessPlayerSession::Find_Defense_Target(std::size_t index) const
+std::optional<HeadlessPlayerSession::DefenseTarget> HeadlessPlayerSession::Find_Defense_Target(
+    std::size_t index, std::optional<std::size_t> missile_launcher) const
 {
     const auto &collision = Simulation.Map_Collision();
     const auto &def = collision.Level().Vehicles()[index];
@@ -806,7 +835,9 @@ std::optional<HeadlessPlayerSession::DefenseTarget> HeadlessPlayerSession::Find_
     const auto origin = look.Get_Translation();
     const auto position = pose.Get_Translation();
     const auto &script = *def.DefenseScript;
-    const float minimum_distance = script.MinimumRange * script.MinimumRange;
+    const bool obelisk = def.ParentBuilding && def.Role == HeadlessLevel::BuildingWeapon::Obelisk;
+    const bool guard_gun = def.ParentBuilding && def.Role == HeadlessLevel::BuildingWeapon::GuardGun;
+    const float minimum_distance = guard_gun && !missile_launcher ? 20 * 20 : script.MinimumRange * script.MinimumRange;
     const float cos_half_arc = std::cos(std::min(def.SightArc * 0.5f, 3.14159265358979323846f));
     float nearest = def.SightRange * def.SightRange;
     std::optional<DefenseTarget> selected;
@@ -821,18 +852,22 @@ std::optional<HeadlessPlayerSession::DefenseTarget> HeadlessPlayerSession::Find_
         if (distance >= nearest || (root - position).Length2() <= minimum_distance) {
             return;
         }
+        if (obelisk) {
+            const auto delta = root - position;
+            if (std::hypot(delta.X, delta.Y) <= 15 || delta.Length2() >= 150 * 150) {
+                return;
+            }
+        }
+        if (missile_launcher && (root - Simulation.Vehicle_State(*missile_launcher).Transform.Get_Translation())
+                .Length2() <= 30 * 30) {
+            return;
+        }
         Vector3 local;
         Matrix3D::Inverse_Transform_Vector(look, *target, &local);
         if (local.X <= cos_half_arc * std::hypot(local.X, local.Y)) {
             return;
         }
-        const auto terrain = collision.Cast_Ray(origin, *target, COLLISION_TYPE_PROJECTILE);
-        const float limit = terrain ? terrain->Fraction : 1;
-        const LineSegClass ray(origin, *target);
-        const auto soldier = Cast_Soldiers(ray, vehicle.ObjectId, limit);
-        const auto obstacle = Cast_Vehicles(ray, soldier ? soldier->Fraction : limit, index);
-        if (obstacle ? obstacle->Index != candidate.Vehicle :
-            (soldier ? soldier->PeerId != candidate.PeerId : terrain.has_value())) {
+        if (!Defense_Line_Clear(index, candidate, origin, *target)) {
             return;
         }
         nearest = distance;
@@ -842,11 +877,110 @@ std::optional<HeadlessPlayerSession::DefenseTarget> HeadlessPlayerSession::Find_
         consider({peer.SoldierObject, id, {}});
     }
     for (std::size_t other = 0; other < Vehicles.size(); ++other) {
-        if (other != index && Vehicles[other].ObjectId != 0) {
+        if (other != index && Vehicles[other].ObjectId != 0 && !collision.Level().Vehicles()[other].ParentBuilding) {
             consider({Vehicles[other].ObjectId, 0, other});
         }
     }
     return selected;
+}
+
+bool HeadlessPlayerSession::Defense_Line_Clear(std::size_t index, const DefenseTarget &candidate,
+    const Vector3 &origin, const Vector3 &target) const
+{
+    const auto terrain = Simulation.Map_Collision().Cast_Ray(origin, target, COLLISION_TYPE_PROJECTILE);
+    const float limit = terrain ? terrain->Fraction : 1;
+    const LineSegClass ray(origin, target);
+    const auto soldier = Cast_Soldiers(ray, Vehicles[index].ObjectId, limit);
+    const auto obstacle = Cast_Vehicles(ray, soldier ? soldier->Fraction : limit, index);
+    return obstacle ? obstacle->Index == candidate.Vehicle :
+        (soldier ? soldier->PeerId == candidate.PeerId : !terrain);
+}
+
+void HeadlessPlayerSession::Advance_Building_Weapon(std::size_t index, float seconds)
+{
+    using Role = HeadlessLevel::BuildingWeapon;
+    const auto &collision = Simulation.Map_Collision();
+    const auto &definition = collision.Level().Vehicles()[index];
+    const auto parent = *definition.ParentBuilding;
+    const auto &building = Buildings[parent];
+    auto &vehicle = Vehicles[index];
+    auto &state = *vehicle.Defense;
+    if (building.Health <= 0 || !building.Powered) {
+        state = {};
+        Set_Obelisk_Charge(parent, false);
+        return;
+    }
+
+    const auto &pose = Simulation.Vehicle_State(index).Transform;
+    const auto position = pose.Get_Translation();
+    const auto &mount = collision.Vehicle_Weapon_Mount(index);
+    const bool obelisk = definition.Role == Role::Obelisk;
+    state.ReplicateBeamRemaining = std::max(0.0f, state.ReplicateBeamRemaining - seconds);
+    const bool was_attacking = state.AttackRemaining > 0;
+    state.AttackRemaining -= seconds;
+    state.ScanRemaining -= seconds;
+    if (obelisk && was_attacking && state.AttackRemaining <= 0) {
+        state.Target.reset();
+        state.Firing = false;
+        state.ScanRemaining = std::uniform_real_distribution<float>(0.5f, 1)(SpreadRandom);
+        Set_Obelisk_Charge(parent, false);
+        return;
+    }
+    if (obelisk && state.WarmupRemaining > 0) {
+        state.WarmupRemaining -= seconds;
+        if (state.WarmupRemaining <= 0) {
+            state.AttackRemaining = 2;
+        }
+    } else if (definition.Role != Role::GuardMissile && state.ScanRemaining <= 0 &&
+        (!obelisk || state.AttackRemaining <= 0)) {
+        state.ScanRemaining = std::uniform_real_distribution<float>(0.5f, 1)(SpreadRandom);
+        if (auto target = Find_Defense_Target(index)) {
+            state.Target = target;
+            if (obelisk) {
+                state.WarmupRemaining = 2;
+                Set_Obelisk_Charge(parent, true);
+            } else {
+                state.AttackRemaining = 10;
+            }
+        }
+        if (definition.Role == Role::GuardGun && building.MissileLauncher) {
+            auto &missile = *Vehicles[*building.MissileLauncher].Defense;
+            if (missile.AttackRemaining <= 0) {
+                if (auto target = Find_Defense_Target(index, building.MissileLauncher)) {
+                    missile.Target = target;
+                    missile.AttackRemaining = 1;
+                }
+            }
+        }
+    }
+
+    state.Firing = false;
+    const auto bullseye = state.Target && (state.AttackRemaining > 0 || state.WarmupRemaining > 0) ?
+        Defense_Bullseye(*state.Target, vehicle.PlayerType) : std::nullopt;
+    if (!bullseye || (obelisk && !Defense_Line_Clear(index, *state.Target, position, *bullseye))) {
+        state.Target.reset();
+        state.WarmupRemaining = 0;
+        state.AttackRemaining = 0;
+        if (obelisk) {
+            Set_Obelisk_Charge(parent, false);
+        }
+        return;
+    }
+    vehicle.Target = *bullseye;
+    const auto delta = vehicle.Target - position;
+    const float range = obelisk ? 150 : 300;
+    const bool in_range = obelisk ?
+        std::hypot(delta.X, delta.Y) > 15 && delta.Length2() < range * range :
+        std::hypot(delta.X, delta.Y) < range;
+    if (!in_range && obelisk) {
+        state.Target.reset();
+        state.WarmupRemaining = 0;
+        state.AttackRemaining = 0;
+        Set_Obelisk_Charge(parent, false);
+        return;
+    }
+    const bool aligned = mount.Advance_Aim(definition, pose, vehicle.Target, seconds, vehicle.Aim);
+    state.Firing = aligned && in_range && state.WarmupRemaining <= 0;
 }
 
 void HeadlessPlayerSession::Advance_Stationary_Defense(std::size_t index, float seconds)
@@ -1163,8 +1297,9 @@ std::optional<HeadlessPlayerSession::VehicleIntersection> HeadlessPlayerSession:
     CastResultStruct hit;
     hit.Fraction = limit;
     std::optional<VehicleIntersection> intersection;
+    const auto &definitions = Simulation.Map_Collision().Level().Vehicles();
     for (std::size_t index = 0; index < Vehicles.size(); ++index) {
-        if (index != ignored_vehicle && Vehicles[index].ObjectId != 0 &&
+        if (index != ignored_vehicle && Vehicles[index].ObjectId != 0 && !definitions[index].ParentBuilding &&
             std::find(pierced_objects.begin(), pierced_objects.end(), Vehicles[index].ObjectId) == pierced_objects.end() &&
             CollisionMath::Collide(ray, Simulation.Vehicle_Bounds(index), &hit)) {
             if (hit.StartBad) {
@@ -1201,6 +1336,9 @@ void HeadlessPlayerSession::Apply_Building_Damage(std::size_t index, bool mct, c
         building.Changed = true;
         const double points = double(damage) * def.DamagePoints * (damage < 0 ? 0.5 : 1);
         Hits.push_back({0, def.PlayerType, attack.ShooterObject, points, def.DeathPoints, building.Health == 0, true});
+        if (building.Health == 0 && def.FactoryId == CHUNKID_GAME_OBJECT_POWERPLANT) {
+            Update_Building_Power(def.PlayerType);
+        }
     }
 }
 
@@ -1900,7 +2038,7 @@ void HeadlessPlayerSession::Send_Vehicle(std::size_t index, int recipient, BYTE 
         packet.Add(0); // Host bone.
         packet.Add(vehicle.PlayerType);
         packet.Add(false); // HUD poke indicator.
-        packet.Add(false); // Hidden.
+        packet.Add(definition.ParentBuilding && definition.Role != HeadlessLevel::BuildingWeapon::GuardGun);
         for (const int occupant : state.Seats) {
             packet.Add(occupant != 0 ? Peers.at(occupant).SoldierObject : -1);
         }
@@ -1932,7 +2070,11 @@ void HeadlessPlayerSession::Send_Vehicle(std::size_t index, int recipient, BYTE 
     packet.Add(vehicle.DriverIsGunner);
     const int gunner_id = Vehicle_Gunner(index);
     const auto *gunner = gunner_id != 0 ? &Peers.at(gunner_id) : nullptr;
-    Write_Smart_Frequent(packet, vehicle.Target, Vehicle_Triggers(vehicle, gunner), state.Input, state.Steering);
+    auto triggers = Vehicle_Triggers(vehicle, gunner);
+    if (vehicle.Defense && vehicle.Defense->ReplicateBeamRemaining > 0) {
+        triggers |= FirePrimary;
+    }
+    Write_Smart_Frequent(packet, vehicle.Target, triggers, state.Input, state.Steering);
     Connection.Send_Packet_To_Individual(packet, recipient,
         dirty == NetworkObjectClass::BIT_FREQUENT ? SEND_UNRELIABLE : SEND_RELIABLE);
 }
@@ -1956,11 +2098,70 @@ void HeadlessPlayerSession::Send_Building(std::size_t index, int recipient, BYTE
     }
     if ((dirty & NetworkObjectClass::BIT_RARE) == NetworkObjectClass::BIT_RARE) {
         packet.Add(building.Health == 0);
-        packet.Add(def.Powered);
+        packet.Add(building.Powered);
         BuildingStateEncoder.Scale(building.State, code);
         packet.Add_Bits(code, BuildingStateEncoder.Get_Bit_Precision());
     }
     Write_Defense(packet, building.Health, def.Shield, building.ShieldType);
+    Connection.Send_Packet_To_Individual(packet, recipient, SEND_RELIABLE);
+}
+
+void HeadlessPlayerSession::Update_Building_Power(int team)
+{
+    const auto &definitions = Simulation.Map_Collision().Level().Buildings();
+    for (std::size_t index = 0; index < Buildings.size(); ++index) {
+        if (definitions[index].PlayerType == team && definitions[index].FactoryId == CHUNKID_GAME_OBJECT_POWERPLANT &&
+            Buildings[index].Health > 0) {
+            return; // A surviving power plant keeps the base powered.
+        }
+    }
+    for (std::size_t index = 0; index < Buildings.size(); ++index) {
+        auto &building = Buildings[index];
+        if (definitions[index].PlayerType == team && building.Powered) {
+            building.Powered = false;
+            building.Changed = true;
+        }
+    }
+}
+
+void HeadlessPlayerSession::Set_Obelisk_Charge(std::size_t index, bool charging)
+{
+    auto &building = Buildings[index];
+    if (!building.ChargeEffect || std::exchange(building.Charging, charging) == charging) {
+        return;
+    }
+    for (const int recipient : MapViewers) {
+        if (Connection.Get_Remote_Host(recipient) && Peers.at(recipient).Ready) {
+            Send_Obelisk_Charge(index, recipient, NetworkObjectClass::BIT_RARE);
+        }
+    }
+}
+
+void HeadlessPlayerSession::Send_Obelisk_Charge(std::size_t index, int recipient, BYTE dirty)
+{
+    const auto &building = Buildings[index];
+    const auto &def = Simulation.Map_Collision().Level().Buildings()[index];
+    cPacket packet;
+    packet.Add(building.ChargeEffect);
+    packet.Add(dirty);
+    packet.Add(false);
+    if (dirty == NetworkObjectClass::BIT_CREATION) {
+        packet.Add(NETCLASSID_GAMEOBJ);
+        packet.Add(81960139); // Obelisk Effect (SimpleGameObj).
+        Write_Position(packet, def.Position + Vector3(0, 0, 45));
+        packet.Add(0.0f);
+    }
+    packet.Add_Terminated_String("OBL_POWERUP", true);
+    packet.Add_Terminated_String("OBL_POWERUP.OBL_POWERUP", true);
+    packet.Add(building.Charging ? 1 : 0);
+    packet.Add(0); // Target frame.
+    packet.Add(2); // ANIM_MODE_STOP.
+    packet.Add(0); // Host object.
+    packet.Add(0); // Host bone.
+    packet.Add(PLAYERTYPE_NEUTRAL);
+    packet.Add(false); // HUD poke indicator.
+    Write_Defense(packet, 500, 0, Headless_Armor_Index(*Armor, 1));
+    packet.Add(false); // Not attached to a host bone.
     Connection.Send_Packet_To_Individual(packet, recipient, SEND_RELIABLE);
 }
 
@@ -1973,7 +2174,7 @@ void HeadlessPlayerSession::Publish_Buildings()
             continue;
         }
         const int old = building.State;
-        building.State = Building_State(definitions[index], building.Health);
+        building.State = Building_State(definitions[index], building.Health, building.Powered);
         for (const int recipient : MapViewers) {
             if (Connection.Get_Remote_Host(recipient)) {
                 Send_Building(index, recipient, NetworkObjectClass::BIT_OCCASIONAL);

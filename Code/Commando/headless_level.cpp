@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <variant>
 
 #include "aabox.h"
 #include "bounded_chunk_reader.h"
@@ -126,7 +127,14 @@ struct VehicleDefinition {
     float SightRange = 0;
     float SightArc = 0;
     bool SightDownMuzzle = false;
+    float Health = 0;
+    float Shield = 0;
+    int SkinSaveId = 0;
+    int ShieldSaveId = 0;
 };
+
+using DefenseScript = std::variant<HeadlessLevel::StationaryDefense, HeadlessLevel::BuildingDefense>;
+constexpr uint32 DefenseDefinitionVariables = 7311607;
 
 struct MapDefinitions {
     std::map<int, SpawnDefinition> Spawners;
@@ -156,6 +164,15 @@ void Read_Vehicle_Definition(LevelReader &reader, int &definition_id, VehicleDef
                     vehicle.SightRange = reader.Value<float>();
                 } else if (part == PhysicalOrSmartDefinitionVariables && field == 10) {
                     vehicle.SightArc = reader.Value<float>();
+                }
+            });
+        } else if (part == DefenseDefinitionVariables) {
+            reader.Each_Micro([&](uint32 field) {
+                switch (field) {
+                case 0: vehicle.Health = reader.Value<float>(); break;
+                case 2: vehicle.SkinSaveId = reader.Value<sint32>(); break;
+                case 3: vehicle.Shield = reader.Value<float>(); break;
+                case 5: vehicle.ShieldSaveId = reader.Value<sint32>(); break;
                 }
             });
         } else if (part == ArmedDefinitionVariables) {
@@ -333,7 +350,7 @@ bool Is_Building(uint32 factory)
 }
 
 void Read_Building_Parts(LevelReader &reader, HeadlessLevel::Building &building, bool &has_position,
-    bool &has_team, int depth)
+    bool &has_team, std::vector<uint32> &observers, int depth)
 {
     reader.Require(depth < 24, "Building inheritance chunks are nested too deeply");
     reader.Each_Chunk([&](uint32 part) {
@@ -349,7 +366,8 @@ void Read_Building_Parts(LevelReader &reader, HeadlessLevel::Building &building,
                 case 14: building.DeathPoints = reader.Value<float>(); break;
                 }
             });
-        } else if (part == GameObjectVariables || part == BuildingVariables || part == DamageableVariables) {
+        } else if (part == GameObjectVariables || part == BuildingVariables || part == DamageableVariables ||
+            part == ScriptableObjectVariables) {
             reader.Each_Micro([&](uint32 field) {
                 if (part == GameObjectVariables && field == 2) {
                     building.DefinitionId = reader.Value<sint32>();
@@ -373,9 +391,12 @@ void Read_Building_Parts(LevelReader &reader, HeadlessLevel::Building &building,
                     building.PlayerType = reader.Value<sint32>();
                     has_team = true;
                 }
+                if (part == ScriptableObjectVariables && field == 2) {
+                    observers.push_back(reader.Value<uint32>());
+                }
             });
         } else if (reader.Has_Children()) {
-            Read_Building_Parts(reader, building, has_position, has_team, depth + 1);
+            Read_Building_Parts(reader, building, has_position, has_team, observers, depth + 1);
         }
     });
 }
@@ -413,7 +434,7 @@ struct SavedVehicle {
     std::vector<uint32> Observers;
 };
 
-void Read_Defense_Scripts(LevelReader &reader, std::map<uint32, HeadlessLevel::StationaryDefense> &scripts)
+void Read_Defense_Scripts(LevelReader &reader, std::map<uint32, DefenseScript> &scripts)
 {
     reader.Each_Chunk([&](uint32 entry) {
         if (entry != ScriptEntry) {
@@ -432,6 +453,17 @@ void Read_Defense_Scripts(LevelReader &reader, std::map<uint32, HeadlessLevel::S
                 case 3: observer = reader.Value<uint32>(); break;
                 }
             });
+            if (observer == 0) {
+                return;
+            }
+            if (name == "M00_Nod_Obelisk_CNC") {
+                scripts.emplace(observer, HeadlessLevel::BuildingDefense::Obelisk);
+                return;
+            }
+            if (name == "M00_Advanced_Guard_Tower") {
+                scripts.emplace(observer, HeadlessLevel::BuildingDefense::AdvancedGuardTower);
+                return;
+            }
             HeadlessLevel::StationaryDefense defense;
             if (name == "M00_Nod_Turret") {
                 defense.AimAtGround = true;
@@ -453,9 +485,7 @@ void Read_Defense_Scripts(LevelReader &reader, std::map<uint32, HeadlessLevel::S
             } else {
                 return;
             }
-            if (observer != 0) {
-                scripts.emplace(observer, defense);
-            }
+            scripts.emplace(observer, defense);
         });
     });
 }
@@ -656,9 +686,10 @@ void HeadlessLevel::Load_Dynamic(const GameDataFile &data, const GameDataFile &d
         }
     }
     LevelReader reader(data);
+    std::map<uint32, DefenseScript> defense_scripts;
+    std::vector<std::vector<uint32>> building_observers;
     reader.In_Chunk(LevelData, [&] {
         std::vector<SavedVehicle> vehicles;
-        std::map<uint32, StationaryDefense> defense_scripts;
         reader.In_Chunk(CHUNKID_COMBAT, [&] {
             reader.Each_Chunk([&](uint32 part) {
                 if (part == CombatSpawners) {
@@ -683,10 +714,11 @@ void HeadlessLevel::Load_Dynamic(const GameDataFile &data, const GameDataFile &d
                             }
                             Building building;
                             building.FactoryId = factory;
+                            auto &observers = building_observers.emplace_back();
                             bool has_position = false;
                             bool has_team = false;
                             reader.In_Chunk(FactoryData, [&] {
-                                Read_Building_Parts(reader, building, has_position, has_team, 0);
+                                Read_Building_Parts(reader, building, has_position, has_team, observers, 0);
                             });
                             reader.Require(has_position && has_team && building.DefinitionId > 0,
                                 "Building is missing serialized gameplay state");
@@ -769,14 +801,71 @@ void HeadlessLevel::Load_Dynamic(const GameDataFile &data, const GameDataFile &d
                 for (const auto observer : saved.Observers) {
                     const auto defense = defense_scripts.find(observer);
                     if (defense != defense_scripts.end()) {
-                        vehicle.DefenseScript = defense->second;
-                        break;
+                        if (const auto *script = std::get_if<StationaryDefense>(&defense->second)) {
+                            vehicle.DefenseScript = *script;
+                            break;
+                        }
                     }
                 }
             }
             LevelVehicles.push_back(std::move(vehicle));
         }
     });
+    for (std::size_t index = 0; index < LevelBuildings.size(); ++index) {
+        auto &building = LevelBuildings[index];
+        for (const auto observer : building_observers[index]) {
+            const auto found = defense_scripts.find(observer);
+            if (found != defense_scripts.end()) {
+                if (const auto *script = std::get_if<BuildingDefense>(&found->second)) {
+                    building.DefenseScript = *script;
+                    break;
+                }
+            }
+        }
+        if (!building.DefenseScript) {
+            continue;
+        }
+        const auto place_weapon = [&](int preset, const char *model, BuildingWeapon role, const Vector3 &offset) {
+            const auto found = map.Vehicles.find(preset);
+            if (found == map.Vehicles.end() || found->second.Kind != VehicleDefinition::Turret) {
+                return;
+            }
+            const auto &def = found->second;
+            if (!std::isfinite(def.Health) || def.Health <= 0 || !std::isfinite(def.Shield) || def.Shield < 0 ||
+                !std::isfinite(def.SightRange) || def.SightRange < 0 ||
+                !std::isfinite(def.SightArc) || def.SightArc < 0) {
+                return;
+            }
+            Vehicle weapon;
+            weapon.DefinitionId = preset;
+            weapon.PlayerType = building.PlayerType;
+            weapon.Health = weapon.HealthMax = def.Health;
+            weapon.Shield = weapon.ShieldMax = def.Shield;
+            weapon.SkinSaveId = def.SkinSaveId;
+            weapon.ShieldSaveId = def.ShieldSaveId;
+            weapon.Model = model;
+            weapon.Transform.Set_Translation(building.Position + offset);
+            weapon.WeaponTurn = def.WeaponTurn;
+            weapon.WeaponTilt = def.WeaponTilt;
+            weapon.SightRange = def.SightRange;
+            weapon.SightArc = def.SightArc;
+            weapon.SightDownMuzzle = def.SightDownMuzzle;
+            weapon.DefenseScript.emplace();
+            weapon.ParentBuilding = index;
+            weapon.Role = role;
+            LevelVehicles.push_back(std::move(weapon));
+        };
+        // Toolkit.cpp places these stock presets at world-space offsets from the building controller.
+        if (*building.DefenseScript == BuildingDefense::Obelisk) {
+            place_weapon(82080086, "V_INVS_TURRET", BuildingWeapon::Obelisk, Vector3(0, 0, 45)); // Nod_Obelisk.
+        } else {
+            place_weapon(82080125, "V_INVS_TURRET", BuildingWeapon::GuardMissile, Vector3(0, 0, 6)); // GDI_AGT.
+            for (const auto &corner : {Vector3(5.179f, -4.239f, -9), Vector3(5.161f, 3.272f, -9),
+                     Vector3(-4.491f, 3.257f, -9), Vector3(-5.133f, -4.366f, -9)}) {
+                place_weapon(82080122, "V_NOD_CGUN", BuildingWeapon::GuardGun, corner); // GDI_Ceiling_Gun_AGT.
+            }
+        }
+    }
 }
 
 bool HeadlessLevel::Bounds::Contains(const Vector3 &point) const

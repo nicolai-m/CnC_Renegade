@@ -497,13 +497,16 @@ std::optional<HeadlessFireMode> Get_Fire_Mode(const EquipmentDefinitions &equipm
         return mode;
     }
     // Repair ammunition uses the instant bullet path with a signed damage value.
-    const bool valid_damage = style == FireStyle::RepairBeam ? ammo.Beam && ammo.Damage < 0 && ammo.Speed >= 400 :
-        ammo.Damage > 0;
     const auto explosion = equipment.Explosions.find(ammo.Explosion);
     const bool valid_explosion = ammo.Explosion == 0 || (vehicle &&
         explosion != equipment.Explosions.end() && std::isfinite(explosion->second.Radius) &&
         explosion->second.Radius >= 0 && std::isfinite(explosion->second.Damage) && explosion->second.Damage >= 0 &&
         !armor.empty() && explosion->second.Warhead < armor.front().Warheads.size());
+    // The Obelisk beam and Advanced Guard Tower missile deal damage through the impact explosion.
+    const bool explosive_damage = vehicle && explosion != equipment.Explosions.end() &&
+        explosion->second.Radius > 0 && explosion->second.Damage > 0;
+    const bool valid_damage = style == FireStyle::RepairBeam ? ammo.Beam && ammo.Damage < 0 && ammo.Speed >= 400 :
+        ammo.Damage > 0 || (ammo.Damage == 0 && explosive_damage);
     const bool valid_tracking = !ammo.Tracking || (vehicle && ammo.Speed < 400 &&
         std::isfinite(ammo.TurnRate) && ammo.TurnRate >= 0 &&
         std::isfinite(ammo.RandomTrackingScale) && ammo.RandomTrackingScale >= 0 && ammo.RandomTrackingScale <= 1);

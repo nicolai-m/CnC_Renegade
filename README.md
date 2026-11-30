@@ -200,6 +200,14 @@ script aims below the target for splash damage. The base defense script
 tracks the target and honors its configured minimum range. Players can
 damage and destroy both types using their original defense values.
 
+The multiplayer Obelisk and Advanced Guard Tower load from their saved
+building scripts. The Obelisk takes two seconds to charge and publishes
+the original charge animation and beam trigger. The Advanced Guard Tower
+spots targets with four corner machine guns and directs its roof launcher
+against targets beyond the missile's minimum range. Both use the original
+ammo and impact presets and stop acquiring targets and firing when destroyed
+or unpowered. Destroying a team's last power plant cuts power to its buildings.
+
 Placed VTOL aircraft use the original forward, strafe, lift, and turn inputs.
 With the default keys, Space climbs and C descends. The server simulates flight
 at 50 Hz, applies the W3D hull to static and dynamic contacts, and limits
@@ -250,9 +258,7 @@ zero hull health the server ejects the occupants near the wreck, sends the
 original explosion, and removes the vehicle and its collision box.
 
 Driving and flight use simplified motion models. Suspension, aircraft pitch
-and roll, impact damage and pushing still need to be ported. The Advanced
-Guard Tower and Obelisk use separate building defense scripts that still
-need to be ported.
+and roll, impact damage and pushing still need to be ported.
 
 `TimeLimitMinutes` starts counting down when the server starts the loaded map.
 Clients receive the remaining round time when joining and after loading the
@@ -269,8 +275,8 @@ points tie. An exact tie goes to Nod. Destroying the last building on an
 opposing team wins the round and awards the original base destruction bonus.
 Set `BaseDestructionEndsGame=no` in `[Settings]` to keep playing after a base is
 destroyed. A new round clears scores and credits and restores the buildings.
-Beacon victory and building functions such as power and production are still
-being ported.
+Beacon victory, production and the effects of power loss on production timing
+are still being ported.
 
 The two-client UDP fixture covers login, map readiness, movement replication,
 the remaining time for a late join, spawn inventory, weapon selection visible

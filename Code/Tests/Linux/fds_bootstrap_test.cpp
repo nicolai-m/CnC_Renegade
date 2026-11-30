@@ -246,7 +246,7 @@ std::string Collision_Data(uint32 last_vertex = 2, bool with_vehicle = false, bo
             parts(W3D_CHUNK_HLOD_AGGREGATE_ARRAY, with_vehicle ? 6 : 4, aggregates)) + vehicle_geometry;
 }
 
-enum class VehicleFixture { None, Ground, Traffic, Flight, Defense };
+enum class VehicleFixture { None, Ground, Traffic, Flight, Defense, BuildingDefense };
 
 std::string Dynamic_Data(float spawn_y = 2, bool with_buildings = false, float gdi_spawn_x = 6,
     VehicleFixture vehicle_fixture = VehicleFixture::None, bool weapon_angles = false)
@@ -257,18 +257,24 @@ std::string Dynamic_Data(float spawn_y = 2, bool with_buildings = false, float g
             Micro(1, id) + Micro(2, transform) + Micro(3, definition) + Micro(6, uint8{1}), false));
     };
     const bool solitary_vehicle = vehicle_fixture == VehicleFixture::Ground || vehicle_fixture == VehicleFixture::Flight;
-    const auto spawners = Chunk(916991657, spawner(10, 100, -6, solitary_vehicle ? 1.15f : spawn_y) +
+    const bool building_defense = vehicle_fixture == VehicleFixture::BuildingDefense;
+    const auto spawners = Chunk(916991657, spawner(10, 100, -6, building_defense ? 2 : (solitary_vehicle ? 1.15f : spawn_y)) +
         spawner(20, 200, gdi_spawn_x, spawn_y));
-    auto building = [](sint32 preset, sint32 id, std::array<float, 3> position, float health) {
+    auto building = [](sint32 preset, sint32 id, std::array<float, 3> position, float health,
+                        sint32 team = PLAYERTYPE_GDI, uint32 observer = 0, bool powered = false) {
         const std::array<float, 4> sphere{position[0], position[1], position[2], 5.0f};
         const auto defense = Chunk(914991020, Micro(3, health) + Micro(4, health) + Micro(5, uint32{17}) +
             Micro(6, 5.0f) + Micro(8, uint32{23}) + Micro(13, 1.0f) + Micro(14, 10.0f), false);
-        return Chunk(CHUNKID_GAME_OBJECT_POWERPLANT, Chunk(0x00100101,
-            Chunk(207011121, Micro(1, position) + Micro(2, uint8{0}) + Micro(3, sphere), false) +
-            Chunk(207011120, Chunk(207011214, Micro(1, sint32{PLAYERTYPE_GDI}), false) +
-                Chunk(910991407, Micro(2, preset) + Micro(3, id), false) + defense)));
+        return Chunk(observer ? CHUNKID_GAME_OBJECT_BUILDING : CHUNKID_GAME_OBJECT_POWERPLANT, Chunk(0x00100101,
+            Chunk(207011121, Micro(1, position) + Micro(2, uint8{powered}) + Micro(3, sphere), false) +
+            Chunk(207011120, Chunk(207011214, Micro(1, team), false) +
+                Chunk(910991407, Micro(2, preset) + Micro(3, id), false) + defense +
+                (observer ? Chunk(627001123, Micro(2, observer), false) : ""))));
     };
-    const auto buildings = with_buildings ?
+    const auto buildings = building_defense ?
+        building(300, 42, {-4, 2, 1.62f}, 10, PLAYERTYPE_NOD, 0, true) +
+            building(301, 43, {-19, 3.8f, -43}, 80, PLAYERTYPE_NOD, 74, true) :
+        with_buildings ?
         building(300, 42, {-4, 2, 1.62f}, 30) + building(301, 43, {-6, 0.8f, 1.62f}, 80) :
         building(300, 42, {5, 1, 2}, 0);
     std::string vehicles;
@@ -295,7 +301,7 @@ std::string Dynamic_Data(float spawn_y = 2, bool with_buildings = false, float g
     if (defense) {
         place_vehicle(0x10203040, 312, 0.5f, true);
         place_vehicle(0x10203140, 312, -4.25f); // Same preset without the script attached.
-    } else if (vehicle_fixture != VehicleFixture::None) {
+    } else if (vehicle_fixture != VehicleFixture::None && !building_defense) {
         place_vehicle(0x10203040, vehicle_fixture == VehicleFixture::Flight ? 311 : 310, -7.02f);
     }
     if (vehicle_fixture == VehicleFixture::Traffic) {
@@ -305,8 +311,12 @@ std::string Dynamic_Data(float spawn_y = 2, bool with_buildings = false, float g
     const auto dynamic = physics.empty() ? "" :
         Chunk(CHUNKID_WWPHYS_BEGIN + 0x50, Chunk(0x7001, Chunk(0x890100, physics)));
     const auto objects = Chunk(916991654, Chunk(916991653, buildings + vehicles));
-    const auto scripts = defense ? Chunk(916991659, Chunk(131001134, Chunk(131001135,
-        Micro(1, "M00_Base_Defense") + Micro(2, "1,20.00,1") + Micro(3, uint32{73}), false))) : "";
+    std::string scripts;
+    if (defense || building_defense) {
+        const auto parameters = defense ? Micro(1, "M00_Base_Defense") + Micro(2, "1,20.00,1") + Micro(3, uint32{73}) :
+            Micro(1, "M00_Nod_Obelisk_CNC") + Micro(2, "0") + Micro(3, uint32{74});
+        scripts = Chunk(916991659, Chunk(131001134, Chunk(131001135, parameters, false)));
+    }
     return Chunk(1011991649, Chunk(CHUNKID_COMBAT, objects + spawners + scripts) + dynamic);
 }
 
@@ -408,7 +418,7 @@ void Check_Soldier_Simulation(const HeadlessCollision &collision)
         "A soldier who walks off the terrain should fall");
 }
 
-enum class VehicleArmament { None, Standard, Burst, Piercing, Burn, BurnImmune, Turret };
+enum class VehicleArmament { None, Standard, Burst, Piercing, Burn, BurnImmune, Turret, Obelisk };
 
 std::string Definitions(bool with_repair_weapon = false, VehicleArmament vehicle_armament = VehicleArmament::None)
 {
@@ -464,10 +474,11 @@ std::string Definitions(bool with_repair_weapon = false, VehicleArmament vehicle
     const auto repair_powerup = Chunk(CHUNKID_GAME_OBJECT_DEF_POWERUP, Chunk(0x00100101,
         Chunk(909991656, Chunk(0x100, Micro(1, sint32{632}) + Micro(3, "pow_repair"), false)) +
         Chunk(909991657, Micro(8, sint32{626}) + Micro(9, uint8{1}) + Micro(10, sint32{-1}), false)));
-    auto building = [](sint32 id, const auto &prefix) {
+    auto building = [vehicle_armament](sint32 id, const auto &prefix) {
         return Chunk(CHUNKID_GAME_OBJECT_DEF_POWERPLANT, Chunk(0x00100101,
             Chunk(0x100, Micro(1, id), false) + Chunk(207011031, Micro(1, prefix) + Micro(2, uint32{1}), false) +
-            Chunk(207011206, Micro(6, sint32{PLAYERTYPE_GDI}), false)));
+            Chunk(207011206, Micro(6, sint32{vehicle_armament == VehicleArmament::Obelisk ?
+                PLAYERTYPE_NOD : PLAYERTYPE_GDI}), false)));
     };
     const auto terminal = Chunk(0x20c03, Chunk(0x00100101,
         Chunk(0x100, Micro(1, sint32{702}), false) + Chunk(8281442, Micro(4, uint8{1}), false)));
@@ -514,18 +525,23 @@ std::string Definitions(bool with_repair_weapon = false, VehicleArmament vehicle
         const auto limits = vehicle_armament == VehicleArmament::Turret ?
             Micro(1, 0.25f) + Micro(2, -0.2f) + Micro(3, 0.15f) + Micro(4, 0.5f) +
                 Micro(5, -0.3f) + Micro(6, 0.4f) : "";
-        const auto armament = vehicle_armament != VehicleArmament::None && (preset == 310 || preset == 312) ?
+        const auto armament = vehicle_armament == VehicleArmament::Obelisk && preset == 82080086 ?
+            Chunk(418001830, Micro(11, sint32{602}) + Micro(12, sint32{6}), false) :
+            vehicle_armament != VehicleArmament::None && (preset == 310 || preset == 312) ?
             Chunk(418001830, limits + Micro(11, sint32{602}) + Micro(12, sint32{burst ? 16 : 6}), false) : "";
-        const auto sight = type == 4 ? Micro(9, 15.0f) + Micro(10, 6.2831855f) : "";
+        const auto sight = type == 4 ? Micro(9, preset == 82080086 ? 180.0f : 15.0f) + Micro(10, 6.2831855f) : "";
+        const auto defense = preset == 82080086 ? Chunk(7311607,
+            Micro(0, 100.0f) + Micro(2, sint32{17}) + Micro(3, 50.0f) + Micro(5, sint32{23}), false) : "";
         return Chunk(CHUNKID_GAME_OBJECT_DEF_VEHICLE, Chunk(0x00100101,
             Chunk(0x100, Micro(1, preset), false) +
-            armament +
+            armament + defense +
             Chunk(909991657, Micro(20, sint32{651}) + sight, false) +
             Chunk(930991657, Micro(1, type) + Micro(27, uint8{type == 4}) + Micro(32, sint32{type == 4 ? 0 : 2}), false) +
             Chunk(0x11051106, Micro(1, sint32{8}) + Micro(2, entry_zone), false) +
             Chunk(0x11051106, Micro(1, sint32{9}) + Micro(4, exit_transform), false)));
     };
-    const auto vehicle_ammo = [burst, piercing](sint32 id, bool guided) {
+    const auto vehicle_ammo = [burst, piercing, vehicle_armament](sint32 id, bool guided) {
+        const bool beam = vehicle_armament == VehicleArmament::Obelisk && !guided;
         const auto guidance = guided ? Micro(18, 8.0f) + Micro(19, uint8{1}) + Micro(20, uint8{1}) +
             Micro(21, uint8{1}) + Micro(24, sint32{643}) : "";
         const bool volleys = burst && !guided;
@@ -533,7 +549,8 @@ std::string Definitions(bool with_repair_weapon = false, VehicleArmament vehicle
         const auto burst_fields = volleys ? Micro(11, sint32{2}) + Micro(14, 1.0f) + Micro(15, sint32{2}) : "";
         return Chunk(CHUNKID_AMMO_DEF, Chunk(0x00100101,
             Chunk(1206091430, Chunk(0x100, Micro(1, id), false)) +
-            Chunk(1206091429, Micro(3, sint32{0}) + Micro(4, volleys ? 10.0f : 20.0f) + Micro(5, 30.0f) +
+            Chunk(1206091429, Micro(3, sint32{0}) + Micro(4, beam ? 0.0f : (volleys ? 10.0f : 20.0f)) +
+                (beam ? Micro(24, sint32{643}) : "") + Micro(5, 30.0f) +
                 Micro(6, guided || penetrates ? 10.0f : 400.0f) + guidance + burst_fields +
                 (penetrates ? Micro(17, sint32{2}) : "") +
                 Micro(31, sint32{volleys ? 2 : 1}) + Micro(48, volleys ? 10.0f : 2.0f), false)));
@@ -541,6 +558,7 @@ std::string Definitions(bool with_repair_weapon = false, VehicleArmament vehicle
     return Chunk(CHUNKID_SAVELOAD_DEFMGR, Chunk(0x101,
         definition(100, PLAYERTYPE_NOD) + definition(200, PLAYERTYPE_GDI) + vehicle(310, 0) + vehicle(311, 3) +
         (vehicle_armament == VehicleArmament::Standard ? vehicle(312, 4) : "") +
+        (vehicle_armament == VehicleArmament::Obelisk ? vehicle(82080086, 4) : "") +
         building(300, "plant") + building(301, "base") + terminal +
         soldier(400, "CnC_Nod_Minigunner_0", 500) + soldier(401, "CnC_GDI_MiniGunner_0", 501) +
         soldier(402, "CnC_Nod_Engineer_0", 500, 624) + soldier(403, "CnC_GDI_Engineer_0", 501, 624) +
@@ -922,6 +940,9 @@ struct Join_Client_State {
     std::map<int, int> Buildings; // Preset ID to network object ID.
     std::map<int, Defense> BuildingVitals;
     std::map<int, bool> BuildingDestroyed;
+    std::map<int, bool> BuildingPowered;
+    std::map<int, int> ObeliskFrames;
+    std::set<int> HiddenWeapons;
     std::map<int, int> VehicleDriver;
     std::map<int, int> VehiclePassenger;
     std::map<int, int> VehicleTeam;
@@ -1236,11 +1257,13 @@ void Read_Vehicle(cPacket &packet, Join_Client_State &client, int object)
     char animation[32];
     packet.Get_Terminated_String(model, sizeof(model), true);
     packet.Get_Terminated_String(animation, sizeof(animation), true);
-    Check(std::string(model) == "TEST_CAR" && *animation == 0, "Wrong vehicle model or animation");
+    const bool hidden_weapon = client.HiddenWeapons.count(object) != 0;
+    Check(std::string(model) == (hidden_weapon ? "V_INVS_TURRET" : "TEST_CAR") && *animation == 0,
+        "Wrong vehicle model or animation");
     Check(Field<int>(packet) == 0 && Field<int>(packet) == 0 && Field<int>(packet) == 3 &&
         Field<int>(packet) == 0 && Field<int>(packet) == 0, "Incorrect vehicle animation fields");
     const int team = Field<int>(packet);
-    Check(!Field<bool>(packet) && !Field<bool>(packet), "Unexpected vehicle HUD or visibility flag");
+    Check(!Field<bool>(packet) && Field<bool>(packet) == hidden_weapon, "Unexpected vehicle HUD or visibility flag");
     const bool stationary = client.StationaryVehicles.count(object) != 0;
     const int driver = stationary ? -1 : Field<int>(packet);
     const int passenger = stationary ? -1 : Field<int>(packet);
@@ -1291,9 +1314,9 @@ void Read_Building(cPacket &packet, Join_Client_State &client, int object, bool 
     ULONG code;
     if (rare) {
         client.BuildingDestroyed[object] = Field<bool>(packet);
-        Check(!Field<bool>(packet), "Wrong fixture building power state");
+        client.BuildingPowered[object] = Field<bool>(packet);
         packet.Get_Bits(code, 4);
-        Check(code >= 8 && code <= 14, "Invalid building damage state");
+        Check(code <= 14 && (code < 8) == client.BuildingPowered[object], "Invalid building power or damage state");
     }
     Join_Client_State::Defense vitals{Field<bool>(packet)};
     packet.Get_Bits(vitals.Health, 11);
@@ -1301,6 +1324,26 @@ void Read_Building(cPacket &packet, Join_Client_State &client, int object, bool 
     packet.Get_Bits(code, 2);
     Check(code == client.ShieldArmorCode && vitals.Shield == 5, "Building damage changed the shield or armor");
     client.BuildingVitals[object] = vitals;
+}
+
+void Read_Obelisk_Charge(cPacket &packet, Join_Client_State &client, int object)
+{
+    char model[32];
+    char animation[32];
+    packet.Get_Terminated_String(model, sizeof(model), true);
+    packet.Get_Terminated_String(animation, sizeof(animation), true);
+    const int frame = Field<int>(packet);
+    Check(std::string(model) == "OBL_POWERUP" && std::string(animation) == "OBL_POWERUP.OBL_POWERUP" &&
+        (frame == 0 || frame == 1) && Field<int>(packet) == 0 && Field<int>(packet) == 2 &&
+        Field<int>(packet) == 0 && Field<int>(packet) == 0 && Field<int>(packet) == PLAYERTYPE_NEUTRAL &&
+        !Field<bool>(packet), "Unexpected Obelisk charge effect");
+    ULONG health, shield, armor;
+    Check(!Field<bool>(packet), "The Obelisk effect should be indestructible");
+    packet.Get_Bits(health, 11);
+    packet.Get_Bits(shield, 11);
+    packet.Get_Bits(armor, 2);
+    Check(health == 512 && shield == 0 && armor == 0 && !Field<bool>(packet), "Invalid Obelisk effect payload");
+    client.ObeliskFrames[object] = frame;
 }
 
 void Read_Charge_Rare(cPacket &packet, Join_Client_State &client, int object)
@@ -1371,6 +1414,8 @@ void Receive_Join_Packet(cPacket &packet, Join_Client_State &client)
         client.VehicleVitals.erase(object);
         client.VehicleFrames.erase(object);
         client.StationaryVehicles.erase(object);
+        client.HiddenWeapons.erase(object);
+        client.ObeliskFrames.erase(object);
         client.SeatedSoldiers.erase(object);
         const auto still_seated = [=](const auto &vehicle) { return vehicle.second == object; };
         Check(std::none_of(client.VehicleDriver.begin(), client.VehicleDriver.end(), still_seated) &&
@@ -1389,6 +1434,7 @@ void Receive_Join_Packet(cPacket &packet, Join_Client_State &client)
             client.Buildings.erase(building);
             client.BuildingVitals.erase(object);
             client.BuildingDestroyed.erase(object);
+            client.BuildingPowered.erase(object);
         }
         Check(packet.Is_Flushed(), "Unexpected data in object deletion");
         return;
@@ -1401,6 +1447,12 @@ void Receive_Join_Packet(cPacket &packet, Join_Client_State &client)
         }
         Read_Charge_Defense(packet, client, object);
         Check(packet.Is_Flushed(), "Unexpected data in C4 state update");
+        return;
+    }
+    if (client.ObeliskFrames.count(object)) {
+        Check(!deleting && dirty == NetworkObjectClass::BIT_RARE, "Invalid Obelisk effect update");
+        Read_Obelisk_Charge(packet, client, object);
+        Check(packet.Is_Flushed(), "Unexpected data in Obelisk effect update");
         return;
     }
     if (client.BuildingVitals.count(object)) {
@@ -1496,13 +1548,16 @@ void Receive_Join_Packet(cPacket &packet, Join_Client_State &client)
         break;
     case 1000: { // GameObj with factory data and all update tiers.
         const int preset = Field<int>(packet);
-        if (preset == 310 || preset == 311 || preset == 312) {
+        if (preset == 310 || preset == 311 || preset == 312 || preset == 82080086) {
             Check(!deleting && !client.VehicleDriver.count(object), "Invalid vehicle creation");
             const auto position = Read_Join_Position(packet, client.MapCRC);
             const float yaw = Field<float>(packet);
             Check(Field<int>(packet) == -99999 && Field<int>(packet) == 0,
                 "Vehicle creation must carry facing, server ownership and the lock owner");
-            if (preset == 312) {
+            if (preset == 82080086) {
+                client.HiddenWeapons.insert(object);
+            }
+            if (preset == 312 || preset == 82080086) {
                 client.StationaryVehicles.insert(object);
                 client.VehicleFrames[object].Position = position;
                 client.VehicleFrames[object].Yaw = yaw;
@@ -1511,6 +1566,12 @@ void Receive_Join_Packet(cPacket &packet, Join_Client_State &client)
             const auto &state = client.VehicleFrames.at(object);
             Check(state.Position == position && std::abs(state.Yaw - yaw) < 0.002f,
                 "Vehicle creation does not match its current pose");
+            break;
+        }
+        if (preset == 81960139) {
+            Read_Join_Position(packet, client.MapCRC);
+            Check(Field<float>(packet) == 0, "Invalid Obelisk effect facing");
+            Read_Obelisk_Charge(packet, client, object);
             break;
         }
         if (preset == 621) {
@@ -2763,6 +2824,100 @@ void Check_Stationary_Defense(const HeadlessCollision &collision, const Headless
     Check(session.Take_Combat_Hits().empty(), "The turret continued to attack a disconnected target");
 }
 
+void Check_Obelisk(const HeadlessCollision &collision, const HeadlessJoinData &data)
+{
+    const auto &weapons = collision.Level().Vehicles();
+    Check(weapons.size() == 1 && weapons.front().ParentBuilding == 1 &&
+        weapons.front().Role == HeadlessLevel::BuildingWeapon::Obelisk &&
+        weapons.front().Transform.Get_Translation() == Vector3(-19, 3.8f, 2),
+        "The saved Obelisk script did not create its launcher at the original offset");
+    const auto &primary = data.VehicleWeapons.at(82080086).PrimaryFire;
+    Check(primary && primary->Bullet && primary->Bullet->Damage == 0 && primary->Bullet->Explosion == 643,
+        "Explosion-only beam ammunition was rejected");
+
+    FirstJoinClient = {};
+    SecondJoinClient = {};
+    const std::vector<HeadlessMap> maps{{"C&C_Test.mix", collision, data}};
+    HeadlessJoinOptions options;
+    options.Owner = u"FixtureHost";
+    options.Title = u"Join fixture";
+    options.Motd = u"Ready";
+    options.Password = u"testpass";
+    options.Address = htonl(INADDR_LOOPBACK);
+    options.TimeLimit = 23;
+    options.FriendlyFire = true;
+    cConnection server;
+    Check(server.Init_As_Server(0, 16, true, INADDR_LOOPBACK), "Could not bind the Obelisk test server");
+    server.Set_Bandwidth_Budget_Out(TestBandwidth);
+    JoinPort = server.Get_Local_Port();
+    JoinKey = data.VersionKey;
+    HeadlessPlayerSession session(maps.front().Collision, server);
+    HeadlessJoin join(server, session, maps, options);
+    server.Install_Application_Acceptance_Handler([&](cPacket &packet) { return join.Accept(packet); });
+    server.Install_Conn_Handler([&](int id) { join.Connected(id); });
+    int received = 0;
+    server.Install_Server_Packet_Handler([&](cPacket &packet, int id) {
+        join.Receive(packet, id);
+        ++received;
+    });
+    cConnection first, second;
+    const auto pump = [&](const auto &ready) {
+        Pump_Clients({&first, &second}, [&] {
+            server.Service_Read();
+            server.Service_Send(true);
+            return ready();
+        });
+    };
+    const auto advance = [&](int steps) {
+        for (int step = 0; step < steps; ++step) {
+            session.Advance(100ms);
+        }
+    };
+    Connect_Join_Client(first, u"First", u"testpass", JoinKey, Receive_First_Join);
+    Connect_Join_Client(second, u"Second", u"testpass", JoinKey, Receive_Second_Join);
+    pump([&] { return FirstJoinClient.OptionsTime && SecondJoinClient.OptionsTime; });
+    Send_Bio(first, u"First", PLAYERTYPE_NOD, 1, "C&C_Test.mix");
+    Send_Bio(second, u"Second", PLAYERTYPE_GDI, 1, "C&C_Test.mix");
+    pump([&] { return FirstJoinClient.GameDataTime && SecondJoinClient.GameDataTime; });
+    const int plant = FirstJoinClient.Buildings.at(300);
+    const int obelisk = FirstJoinClient.Buildings.at(301);
+    Check(FirstJoinClient.HiddenWeapons.size() == 1 && FirstJoinClient.ObeliskFrames.size() == 1,
+        "Joining client did not receive the Obelisk weapon and its effect");
+    const int launcher = *FirstJoinClient.HiddenWeapons.begin();
+    const int effect = FirstJoinClient.ObeliskFrames.begin()->first;
+    const auto frame_is = [&](int frame) {
+        return FirstJoinClient.ObeliskFrames.at(effect) == frame && SecondJoinClient.ObeliskFrames.at(effect) == frame;
+    };
+    Check(frame_is(0) && FirstJoinClient.BuildingPowered.at(obelisk), "Invalid initial Obelisk state");
+    advance(19);
+    pump([&] { return frame_is(1); });
+    Check(session.Take_Combat_Hits().empty(), "The beam fired before its two-second charge completed");
+    advance(3);
+    pump([&] {
+        return FirstJoinClient.ExplosionOwners == std::vector<int>{launcher} &&
+            SecondJoinClient.ExplosionOwners == std::vector<int>{launcher} &&
+            FirstJoinClient.VehicleFrames.at(launcher).Fire == 1 && SecondJoinClient.VehicleFrames.at(launcher).Fire == 1;
+    });
+    const auto beam_hits = session.Take_Combat_Hits();
+    Check(beam_hits.size() == 1 && beam_hits[0].VictimPeer == 2 && beam_hits[0].ShooterSoldier == launcher,
+        "The Obelisk explosion did not damage the opposing soldier");
+
+    const int before = received;
+    cPacket input;
+    Write_Movement(input, FirstControlObject, 1, FirstJoinClient.Soldiers.at(1),
+        {4, 0, 1.62f}, 21.0f, 8, 0, 1, false);
+    first.Send_Packet_To_Individual(input, SERVER_RHOST_ID, SEND_RELIABLE);
+    pump([&] { return received > before; });
+    advance(2);
+    pump([&] {
+        return FirstJoinClient.BuildingDestroyed.at(plant) && SecondJoinClient.BuildingDestroyed.at(plant) &&
+            !FirstJoinClient.BuildingPowered.at(obelisk) && !SecondJoinClient.BuildingPowered.at(obelisk) && frame_is(0);
+    });
+    session.Take_Combat_Hits();
+    advance(60);
+    Check(session.Take_Combat_Hits().empty(), "The Obelisk continued firing after losing power");
+}
+
 void Check_Vehicle_Weapons(const HeadlessCollision &collision, const HeadlessJoinData &data, VehicleArmament armament)
 {
     FirstJoinClient = {};
@@ -3660,6 +3815,18 @@ int main(int argc, char **argv)
         const auto defense_join_data = Load_Headless_Join_Data(838, charge_armor, core.Find("strings.tdb").value(),
             defense_archive.Find("objects.ddb").value(), std::nullopt, [](const std::string &) { return std::nullopt; });
         Check_Stationary_Defense(defense_collision, defense_join_data);
+        Write_Archive(data / "obelisk.mix", {{"OBJECTS.DDB", Definitions(false, VehicleArmament::Obelisk)},
+            {"OBELISK.LDD", Dynamic_Data(2.95f, false, 6, VehicleFixture::BuildingDefense)},
+            {"OBELISK.LSD", Static_Data(2, 20, true)}, {"COLLIDERS.W3D", Collision_Data(2, true)}});
+        const MixArchive obelisk_archive(data / "obelisk.mix");
+        auto obelisk_level = HeadlessLevel::Load(obelisk_archive.Find("obelisk.lsd").value(),
+            obelisk_archive.Find("obelisk.ldd").value(), obelisk_archive.Find("objects.ddb").value(), std::nullopt);
+        const auto obelisk_collision = HeadlessCollision::Load(std::move(obelisk_level),
+            [&](const std::string &name) { return obelisk_archive.Find(name); }, vehicles_archive.Find("vehicles.dep"));
+        const HeadlessArmorTable obelisk_armor{{17, {{0.5f, 0}, {1, 0}}}, {23, {{2, 0}, {1, 0}}}};
+        const auto obelisk_join_data = Load_Headless_Join_Data(838, obelisk_armor, core.Find("strings.tdb").value(),
+            obelisk_archive.Find("objects.ddb").value(), std::nullopt, [](const std::string &) { return std::nullopt; });
+        Check_Obelisk(obelisk_collision, obelisk_join_data);
         Check_Proximity_Combat(vehicle_combat_collision, proximity_join_data);
         const auto repair_mine_data = Load_Headless_Join_Data(838, repair_armor, core.Find("strings.tdb").value(),
             repair_archive.Find("objects.ddb").value(), std::nullopt, [](const std::string &) { return std::nullopt; },

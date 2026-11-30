@@ -174,6 +174,10 @@ private:
         unsigned ShieldType = 0;
         int State = -1;
         bool Changed = false;
+        bool Powered = true;
+        std::optional<std::size_t> MissileLauncher;
+        int ChargeEffect = 0;
+        bool Charging = false;
     };
 
     struct DefenseTarget {
@@ -188,6 +192,8 @@ private:
         float AttackRemaining = 0;
         float IdleRemaining = 10;
         bool Firing = false;
+        float WarmupRemaining = 0;
+        float ReplicateBeamRemaining = 0;
     };
 
     struct VehicleState {
@@ -231,8 +237,12 @@ private:
     static ULONG Vehicle_Triggers(const VehicleState &vehicle, const Peer *gunner);
     void Advance_Vehicle_Weapon(std::size_t index, HeadlessSimulation::Clock::duration elapsed);
     void Advance_Stationary_Defense(std::size_t index, float seconds);
-    std::optional<DefenseTarget> Find_Defense_Target(std::size_t index) const;
+    void Advance_Building_Weapon(std::size_t index, float seconds);
+    std::optional<DefenseTarget> Find_Defense_Target(std::size_t index,
+        std::optional<std::size_t> missile_launcher = std::nullopt) const;
     std::optional<Vector3> Defense_Bullseye(const DefenseTarget &target, int team) const;
+    bool Defense_Line_Clear(std::size_t index, const DefenseTarget &candidate,
+        const Vector3 &origin, const Vector3 &target) const;
     void Fire_Vehicle_Bullet(std::size_t index, int shooter, const Vector3 &aim, const HeadlessBulletDefinition &definition,
         bool primary);
     void Fire_Bullet(int shooter, int team, const Vector3 &aim, const Vector3 &start, Vector3 direction,
@@ -279,6 +289,9 @@ private:
         float turn = 0);
     void Publish_Player(int peer_id, Peer &peer);
     void Send_Building(std::size_t index, int recipient, BYTE dirty);
+    void Update_Building_Power(int team);
+    void Set_Obelisk_Charge(std::size_t building, bool charging);
+    void Send_Obelisk_Charge(std::size_t building, int recipient, BYTE dirty);
     void Publish_Buildings();
     void Clear_Map_Objects();
 
