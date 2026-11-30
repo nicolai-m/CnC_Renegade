@@ -224,7 +224,7 @@ std::string Collision_Data(uint32 last_vertex = 2, bool with_vehicle = false)
             parts(W3D_CHUNK_HLOD_AGGREGATE_ARRAY, with_vehicle ? 6 : 4, aggregates)) + vehicle_geometry;
 }
 
-enum class VehicleFixture { None, Ground, Traffic, Flight };
+enum class VehicleFixture { None, Ground, Traffic, Flight, Piercing };
 
 std::string Dynamic_Data(float spawn_y = 2, bool with_buildings = false, float gdi_spawn_x = 6,
     VehicleFixture vehicle_fixture = VehicleFixture::None)
@@ -234,9 +234,12 @@ std::string Dynamic_Data(float spawn_y = 2, bool with_buildings = false, float g
         return Chunk(1014991133, Chunk(1014991054,
             Micro(1, id) + Micro(2, transform) + Micro(3, definition) + Micro(6, uint8{1}), false));
     };
-    const bool solitary_vehicle = vehicle_fixture == VehicleFixture::Ground || vehicle_fixture == VehicleFixture::Flight;
+    const bool piercing = vehicle_fixture == VehicleFixture::Piercing;
+    const bool solitary_vehicle = vehicle_fixture == VehicleFixture::Ground || vehicle_fixture == VehicleFixture::Flight ||
+        piercing;
     const auto spawners = Chunk(916991657, spawner(10, 100, -6, solitary_vehicle ? 1.15f : spawn_y) +
-        spawner(20, 200, gdi_spawn_x, spawn_y));
+        spawner(20, 200, gdi_spawn_x, spawn_y) + (piercing ?
+            spawner(30, 200, -2.85f, spawn_y) + spawner(40, 200, -1.55f, spawn_y) : ""));
     auto building = [](sint32 preset, sint32 id, std::array<float, 3> position, float health) {
         const std::array<float, 4> sphere{position[0], position[1], position[2], 5.0f};
         const auto defense = Chunk(914991020, Micro(3, health) + Micro(4, health) + Micro(5, uint32{17}) +
@@ -376,11 +379,12 @@ void Check_Soldier_Simulation(const HeadlessCollision &collision)
         "A soldier who walks off the terrain should fall");
 }
 
-enum class VehicleArmament { None, Standard, Burst };
+enum class VehicleArmament { None, Standard, Burst, Piercing };
 
 std::string Definitions(bool with_repair_weapon = false, VehicleArmament vehicle_armament = VehicleArmament::None)
 {
     const bool burst = vehicle_armament == VehicleArmament::Burst;
+    const bool piercing = vehicle_armament == VehicleArmament::Piercing;
     auto definition = [](sint32 id, sint32 team) {
         return Chunk(CHUNKID_SPAWNER_DEF, Chunk(0x00100101,
             Chunk(1013991542, Chunk(0x100, Micro(1, id), false)) +
@@ -488,15 +492,17 @@ std::string Definitions(bool with_repair_weapon = false, VehicleArmament vehicle
             Chunk(0x11051106, Micro(1, sint32{8}) + Micro(2, entry_zone), false) +
             Chunk(0x11051106, Micro(1, sint32{9}) + Micro(4, exit_transform), false)));
     };
-    const auto vehicle_ammo = [burst](sint32 id, bool guided) {
+    const auto vehicle_ammo = [burst, piercing](sint32 id, bool guided) {
         const auto guidance = guided ? Micro(18, 8.0f) + Micro(19, uint8{1}) + Micro(20, uint8{1}) +
             Micro(21, uint8{1}) + Micro(24, sint32{643}) : "";
         const bool volleys = burst && !guided;
+        const bool penetrates = piercing && !guided;
         const auto burst_fields = volleys ? Micro(11, sint32{2}) + Micro(14, 1.0f) + Micro(15, sint32{2}) : "";
         return Chunk(CHUNKID_AMMO_DEF, Chunk(0x00100101,
             Chunk(1206091430, Chunk(0x100, Micro(1, id), false)) +
             Chunk(1206091429, Micro(3, sint32{0}) + Micro(4, volleys ? 10.0f : 20.0f) + Micro(5, 30.0f) +
-                Micro(6, guided ? 10.0f : 400.0f) + guidance + burst_fields +
+                Micro(6, guided || penetrates ? 10.0f : 400.0f) + guidance + burst_fields +
+                (penetrates ? Micro(17, sint32{2}) : "") +
                 Micro(31, sint32{volleys ? 2 : 1}) + Micro(48, volleys ? 10.0f : 2.0f), false)));
     };
     return Chunk(CHUNKID_SAVELOAD_DEFMGR, Chunk(0x101,
@@ -2575,8 +2581,10 @@ void Check_Vehicle_Weapons(const HeadlessCollision &collision, const HeadlessJoi
     FirstJoinClient = {};
     SecondJoinClient = {};
     LateJoinClient = {};
+    LoadingJoinClient = {};
     const auto &weapon = data.VehicleWeapons.at(310);
     const bool burst = armament == VehicleArmament::Burst;
+    const bool piercing = armament == VehicleArmament::Piercing;
     const int starting_rounds = burst ? 16 : 6;
     Check(weapon.Total_Rounds() == starting_rounds && weapon.PrimaryFire && weapon.SecondaryFire &&
         weapon.SecondaryFire->Bullet->Explosion == 643, "Vehicle weapon loadout did not use the original presets");
@@ -2590,6 +2598,9 @@ void Check_Vehicle_Weapons(const HeadlessCollision &collision, const HeadlessJoi
     } else {
         Check(weapon.ClipRounds == 2 && weapon.ReserveRounds == 4 && !weapon.Burst,
             "Vehicle weapon lost its standard magazine or reserve");
+    }
+    if (piercing) {
+        Check(weapon.PrimaryFire->Bullet->SoftPierceLimit == 2, "Vehicle ammunition lost its piercing limit");
     }
     const std::vector<HeadlessMap> maps{{"C&C_Test.mix", collision, data}};
     HeadlessJoinOptions options;
@@ -2613,9 +2624,9 @@ void Check_Vehicle_Weapons(const HeadlessCollision &collision, const HeadlessJoi
         join.Receive(packet, id);
         ++received;
     });
-    cConnection driver_client, target_client, gunner_client;
+    cConnection driver_client, target_client, gunner_client, far_client;
     const auto pump = [&](const auto &ready) {
-        Pump_Clients({&driver_client, &target_client, &gunner_client}, [&] {
+        Pump_Clients({&driver_client, &target_client, &gunner_client, &far_client}, [&] {
             server.Service_Read();
             server.Service_Send(true);
             return ready();
@@ -2662,6 +2673,43 @@ void Check_Vehicle_Weapons(const HeadlessCollision &collision, const HeadlessJoi
     advance();
     controls(driver_client, driver, true, action, 0);
     pump([&] { return SecondJoinClient.VehicleDriver.at(vehicle) == driver && state(starting_rounds, 100); });
+    if (piercing) {
+        Connect_Join_Client(gunner_client, u"Late", u"testpass", JoinKey, Receive_Late_Join);
+        pump([&] { return LateJoinClient.OptionsTime.has_value(); });
+        Send_Bio(gunner_client, u"Late", PLAYERTYPE_GDI, 1, "C&C_Test.mix");
+        pump([&] { return LateJoinClient.GameDataTime && FirstJoinClient.Soldiers.count(3); });
+        Connect_Join_Client(far_client, u"Loading", u"testpass", JoinKey, Receive_Loading_Join);
+        pump([&] { return LoadingJoinClient.OptionsTime.has_value(); });
+        Send_Bio(far_client, u"Loading", PLAYERTYPE_GDI, 1, "C&C_Test.mix");
+        pump([&] { return LoadingJoinClient.GameDataTime && FirstJoinClient.Soldiers.count(4); });
+        const int middle = FirstJoinClient.Soldiers.at(3);
+        const int far = FirstJoinClient.Soldiers.at(4);
+        const auto shield_code = [](int points) { return std::round(points * 2047.0 / 2000.0); };
+        const auto fire = [&](const std::vector<int> &expected, int near_shield, int middle_shield) {
+            controls(driver_client, driver, false, 0, 1, false);
+            for (int tick = 0; tick < 50; ++tick) {
+                session.Advance(20ms);
+            }
+            std::vector<int> victims;
+            for (const auto &hit : session.Take_Combat_Hits()) {
+                Check(hit.ShooterSoldier == driver && !hit.Fatal, "Piercing shot lost its gunner or killed its target");
+                victims.push_back(hit.VictimPeer);
+            }
+            Check(victims == expected, "A piercing shot hit the wrong targets or damaged a target more than once");
+            pump([&] {
+                return FirstJoinClient.Vitals.at(target).Shield == shield_code(near_shield) &&
+                    FirstJoinClient.Vitals.at(middle).Shield == shield_code(middle_shield);
+            });
+            const auto &behind = FirstJoinClient.Vitals.at(far);
+            Check(behind.Health == shield_code(100) && behind.Shield == shield_code(50),
+                "A piercing shot continued past the configured target limit");
+        };
+        fire({2}, 10, 50); // A hard shield remains on the first target.
+        fire({2, 3}, 0, 10); // The first target's shield breaks on this hit.
+        fire({2, 3}, 0, 0);
+        fire({2, 3}, 0, 0); // Both targets are soft, so the ammunition limit stops the projectile.
+        return;
+    }
     if (burst) {
         controls(driver_client, driver, false, 0, 1, false);
         for (int step = 0; step < 4; ++step) {
@@ -3307,13 +3355,22 @@ int main(int argc, char **argv)
         const auto vehicle_combat_collision = HeadlessCollision::Load(std::move(vehicle_combat_level),
             [&](const std::string &name) { return vehicles_archive.Find(name); }, vehicles_archive.Find("vehicles.dep"));
         Check_Vehicle_Combat(vehicle_combat_collision, repair_join_data);
-        for (const auto armament : {VehicleArmament::Standard, VehicleArmament::Burst}) {
+        Write_Archive(data / "vehicle-piercing.mix", {{"PIERCE.LDD", Dynamic_Data(2, false, -4.15f, VehicleFixture::Piercing)}});
+        const MixArchive piercing_archive(data / "vehicle-piercing.mix");
+        auto piercing_level = HeadlessLevel::Load(vehicles_archive.Find("vehicles.lsd").value(),
+            piercing_archive.Find("pierce.ldd").value(), repair_archive.Find("objects.ddb").value(), std::nullopt);
+        const auto piercing_collision = HeadlessCollision::Load(std::move(piercing_level),
+            [&](const std::string &name) { return vehicles_archive.Find(name); }, vehicles_archive.Find("vehicles.dep"));
+        const HeadlessArmorTable piercing_armor{{17, {{0.5f, 0}}, true}, {23, {{2, 1}}}};
+        for (const auto armament : {VehicleArmament::Standard, VehicleArmament::Burst, VehicleArmament::Piercing}) {
             Write_Archive(data / "vehicle-weapons.dbs", {{"OBJECTS.DDB", Definitions(false, armament)}});
             const MixArchive vehicle_weapons_archive(data / "vehicle-weapons.dbs");
-            const auto vehicle_weapons_data = Load_Headless_Join_Data(838, charge_armor, core.Find("strings.tdb").value(),
+            const bool piercing = armament == VehicleArmament::Piercing;
+            const auto vehicle_weapons_data = Load_Headless_Join_Data(838, piercing ? piercing_armor : charge_armor,
+                core.Find("strings.tdb").value(),
                 vehicle_weapons_archive.Find("objects.ddb").value(), std::nullopt,
                 [](const std::string &) { return std::nullopt; });
-            Check_Vehicle_Weapons(vehicle_combat_collision, vehicle_weapons_data, armament);
+            Check_Vehicle_Weapons(piercing ? piercing_collision : vehicle_combat_collision, vehicle_weapons_data, armament);
         }
         Check_Proximity_Combat(vehicle_combat_collision, proximity_join_data);
         const auto repair_mine_data = Load_Headless_Join_Data(838, repair_armor, core.Find("strings.tdb").value(),

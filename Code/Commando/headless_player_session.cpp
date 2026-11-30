@@ -778,7 +778,8 @@ void HeadlessPlayerSession::Fire_Bullet(const Peer &peer, int team, const Vector
     }
     direction.Normalize();
     Bullet launch{{peer.SoldierObject, team, definition.Damage, definition.Warhead},
-        start, direction, definition.Speed, definition.Range * 1.2f, vehicle, definition.Explosion, {}};
+        start, direction, definition.Speed, definition.Range * 1.2f, vehicle, definition.Explosion, {},
+        definition.SoftPierceLimit, {}};
     if (definition.Homing) {
         launch.Homing = Acquire_Homing_Target(launch, *definition.Homing, peer.Target);
     }
@@ -888,98 +889,138 @@ void HeadlessPlayerSession::Detonate_Bullet(const Bullet &bullet, const Vector3 
     }
 }
 
-bool HeadlessPlayerSession::Trace_Bullet(const Bullet &bullet, const Vector3 &end)
+bool HeadlessPlayerSession::Pierce_Soft_Target(Bullet &bullet, int object, unsigned skin,
+    unsigned shield_type, float shield) const
+{
+    const auto soft = [&](unsigned type) { return type < Armor->size() && (*Armor)[type].Soft; };
+    // DefenseObjectClass determines softness after applying the hit to the shield.
+    if (bullet.SoftHitsRemaining <= 1 || !soft(skin) || (shield > 0 && !soft(shield_type))) {
+        return false;
+    }
+    --bullet.SoftHitsRemaining;
+    bullet.PiercedObjects.push_back(object);
+    return true;
+}
+
+bool HeadlessPlayerSession::Trace_Bullet(Bullet &bullet, const Vector3 &end)
 {
     const auto &collision = Simulation.Map_Collision();
-    const auto terrain = collision.Cast_Ray(bullet.Position, end, COLLISION_TYPE_PROJECTILE);
-    if (terrain && terrain->StartsInside) {
-        return true;
-    }
-    const LineSegClass ray(bullet.Position, end);
-    const float terrain_fraction = terrain ? terrain->Fraction : 1.0f;
-    const auto target = Cast_Soldiers(ray, bullet.Attack.ShooterObject, terrain_fraction);
-    const float solid_fraction = target ? target->Fraction : terrain_fraction;
-    const auto vehicle = Cast_Vehicles(ray, solid_fraction, bullet.FiringVehicle);
-    float charge_fraction = vehicle ? vehicle->Fraction : solid_fraction;
-    auto charge = Charges.end();
-    for (auto it = Charges.begin(); it != Charges.end(); ++it) {
-        CastResultStruct hit;
-        hit.Fraction = charge_fraction;
-        if (!CollisionMath::Collide(ray, SphereClass(it->Position, ChargeHitRadius), &hit)) {
-            continue;
+    auto start = bullet.Position;
+    while (start != end) {
+        const auto terrain = collision.Cast_Ray(start, end, COLLISION_TYPE_PROJECTILE);
+        if (terrain && terrain->StartsInside) {
+            return true;
         }
-        // A mine's approximate hit sphere can extend through the surface it is stuck to.
-        if (collision.Cast_Ray(bullet.Position, it->Position, COLLISION_TYPE_PROJECTILE)) {
-            continue;
+        const LineSegClass ray(start, end);
+        const float terrain_fraction = terrain ? terrain->Fraction : 1.0f;
+        const auto target = Cast_Soldiers(ray, bullet.Attack.ShooterObject, terrain_fraction, bullet.PiercedObjects);
+        const float solid_fraction = target ? target->Fraction : terrain_fraction;
+        const auto vehicle = Cast_Vehicles(ray, solid_fraction, bullet.FiringVehicle, bullet.PiercedObjects);
+        float charge_fraction = vehicle ? vehicle->Fraction : solid_fraction;
+        auto charge = Charges.end();
+        for (auto it = Charges.begin(); it != Charges.end(); ++it) {
+            if (std::find(bullet.PiercedObjects.begin(), bullet.PiercedObjects.end(), it->ObjectId) !=
+                bullet.PiercedObjects.end()) {
+                continue;
+            }
+            CastResultStruct hit;
+            hit.Fraction = charge_fraction;
+            if (!CollisionMath::Collide(ray, SphereClass(it->Position, ChargeHitRadius), &hit)) {
+                continue;
+            }
+            // A mine's approximate hit sphere can extend through the surface it is stuck to.
+            if (collision.Cast_Ray(start, it->Position, COLLISION_TYPE_PROJECTILE)) {
+                continue;
+            }
+            charge = it;
+            charge_fraction = hit.Fraction;
         }
-        charge = it;
-        charge_fraction = hit.Fraction;
-    }
-    const auto prior_wrecks = VehicleExplosions.size();
-    const auto impact = [&](float fraction, int victim = 0) {
-        if (bullet.Explosion > 0) {
-            Vector3 position;
-            ray.Compute_Point(fraction, &position);
-            const auto ejected = VehicleExplosions.size() > prior_wrecks ?
-                VehicleExplosions[prior_wrecks].EjectedSoldiers : std::vector<int>{};
-            Detonate_Bullet(bullet, position, victim, ejected);
+        const auto prior_wrecks = VehicleExplosions.size();
+        const auto impact = [&](float fraction, int victim = 0) {
+            if (bullet.Explosion > 0) {
+                Vector3 position;
+                ray.Compute_Point(fraction, &position);
+                const auto ejected = VehicleExplosions.size() > prior_wrecks ?
+                    VehicleExplosions[prior_wrecks].EjectedSoldiers : std::vector<int>{};
+                Detonate_Bullet(bullet, position, victim, ejected);
+            }
+            return true;
+        };
+        if (charge != Charges.end()) {
+            // An attached charge must not shield its host from a shot.
+            if (charge->AttachedVehicle) {
+                Apply_Vehicle_Damage(*charge->AttachedVehicle, bullet.Attack);
+            } else if (const auto host = Peers.find(charge->AttachedPeer);
+                host != Peers.end() && host->second.Ready && host->second.SoldierObject == charge->AttachedObject) {
+                Apply_Soldier_Damage(host->first, host->second, bullet.Attack);
+            }
+            const bool defused = Apply_Charge_Damage(*charge, bullet.Attack);
+            const bool pierced = Pierce_Soft_Target(bullet, charge->ObjectId,
+                charge->Definition.Skin, charge->Definition.ShieldType, charge->Shield);
+            if (defused) {
+                Charges.erase(charge);
+            }
+            if (pierced) {
+                ray.Compute_Point(charge_fraction, &start);
+                continue;
+            }
+            return impact(charge_fraction);
         }
-        return true;
-    };
-    if (charge != Charges.end()) {
-        // An attached charge must not shield its host from a shot.
-        if (charge->AttachedVehicle) {
-            Apply_Vehicle_Damage(*charge->AttachedVehicle, bullet.Attack);
-        } else if (const auto host = Peers.find(charge->AttachedPeer);
-            host != Peers.end() && host->second.Ready && host->second.SoldierObject == charge->AttachedObject) {
-            Apply_Soldier_Damage(host->first, host->second, bullet.Attack);
+        if (vehicle) {
+            const auto &state = Vehicles[vehicle->Index];
+            const int victim = state.ObjectId;
+            Apply_Vehicle_Damage(vehicle->Index, bullet.Attack);
+            if (Pierce_Soft_Target(bullet, victim, state.Skin, state.ShieldType, state.Shield)) {
+                ray.Compute_Point(vehicle->Fraction, &start);
+                continue;
+            }
+            return impact(vehicle->Fraction, victim);
         }
-        if (Apply_Charge_Damage(*charge, bullet.Attack)) {
-            Charges.erase(charge);
+        if (target) {
+            auto &peer = Peers.at(target->PeerId);
+            Apply_Soldier_Damage(target->PeerId, peer, bullet.Attack);
+            if (Pierce_Soft_Target(bullet, peer.SoldierObject, peer.Skin, peer.ShieldType, peer.Shield)) {
+                ray.Compute_Point(target->Fraction, &start);
+                continue;
+            }
+            return impact(target->Fraction, peer.SoldierObject);
         }
-        return impact(charge_fraction);
-    }
-    if (vehicle) {
-        const int victim = Vehicles[vehicle->Index].ObjectId;
-        Apply_Vehicle_Damage(vehicle->Index, bullet.Attack);
-        return impact(vehicle->Fraction, victim);
-    }
-    if (target) {
-        Apply_Soldier_Damage(target->PeerId, Peers.at(target->PeerId), bullet.Attack);
-        return impact(target->Fraction, Peers.at(target->PeerId).SoldierObject);
-    }
-    if (terrain) {
-        if (const auto owner = collision.Building_For_Object(terrain->ObjectIndex)) {
-            Apply_Building_Damage(*owner, collision.Level().Static_Objects()[terrain->ObjectIndex].MCT, bullet.Attack);
+        if (terrain) {
+            if (const auto owner = collision.Building_For_Object(terrain->ObjectIndex)) {
+                Apply_Building_Damage(*owner, collision.Level().Static_Objects()[terrain->ObjectIndex].MCT, bullet.Attack);
+            }
+            return bullet.Homing && !bullet.Homing->Definition.ExplodeOnTerrain ? true : impact(terrain->Fraction);
         }
-        return bullet.Homing && !bullet.Homing->Definition.ExplodeOnTerrain ? true : impact(terrain->Fraction);
+        break;
     }
     return false;
 }
 
 std::optional<HeadlessPlayerSession::SoldierIntersection> HeadlessPlayerSession::Cast_Soldiers(
-    const LineSegClass &ray, int ignore_object, float limit) const
+    const LineSegClass &ray, int ignore_object, float limit, const std::vector<int> &pierced_objects) const
 {
     CastResultStruct hit;
     hit.Fraction = limit;
     std::optional<SoldierIntersection> intersection;
     for (const auto &[id, peer] : Peers) {
-        if (!peer.Ready || peer.Health <= 0 || peer.Vehicle || peer.SoldierObject == ignore_object) {
+        if (!peer.Ready || peer.Health <= 0 || peer.Vehicle || peer.SoldierObject == ignore_object ||
+            std::find(pierced_objects.begin(), pierced_objects.end(), peer.SoldierObject) != pierced_objects.end()) {
             continue;
         }
         const auto &soldier = *Simulation.Find_Soldier(id);
         if (CollisionMath::Collide(ray, HeadlessSimulation::Soldier_Bounds(soldier.Position), &hit)) {
-            intersection = SoldierIntersection{id, hit.Fraction};
             if (hit.StartBad) {
-                break;
+                return SoldierIntersection{id, 0};
             }
+            intersection = SoldierIntersection{id, hit.Fraction};
         }
     }
     return intersection;
 }
 
 std::optional<HeadlessPlayerSession::VehicleIntersection> HeadlessPlayerSession::Cast_Vehicles(
-    const LineSegClass &ray, float limit, std::optional<std::size_t> ignored_vehicle) const
+    const LineSegClass &ray, float limit, std::optional<std::size_t> ignored_vehicle,
+    const std::vector<int> &pierced_objects) const
 {
     CastResultStruct hit;
     hit.Fraction = limit;
@@ -987,6 +1028,7 @@ std::optional<HeadlessPlayerSession::VehicleIntersection> HeadlessPlayerSession:
     const auto &definitions = Simulation.Map_Collision().Level().Vehicles();
     for (std::size_t index = 0; index < Vehicles.size(); ++index) {
         if (index != ignored_vehicle && Vehicles[index].ObjectId != 0 && definitions[index].UsesVehiclePhysics &&
+            std::find(pierced_objects.begin(), pierced_objects.end(), Vehicles[index].ObjectId) == pierced_objects.end() &&
             CollisionMath::Collide(ray, Simulation.Vehicle_Bounds(index), &hit)) {
             if (hit.StartBad) {
                 return VehicleIntersection{index, 0};

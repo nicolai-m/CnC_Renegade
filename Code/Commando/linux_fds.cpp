@@ -2,6 +2,7 @@
 #include <arpa/inet.h>
 #include <ifaddrs.h>
 #include <net/if.h>
+#include <algorithm>
 #include <charconv>
 #include <chrono>
 #include <cmath>
@@ -422,6 +423,10 @@ HeadlessArmorTable Load_Armor(const GameDataFile &armor)
     for (const auto &key : order["warhead_types"]) {
         warheads.push_back(Fold_Ascii(get("warhead_types", key)));
     }
+    std::vector<std::string> soft_armor;
+    for (const auto &key : order["soft_armor"]) {
+        soft_armor.push_back(Fold_Ascii(get("soft_armor", key)));
+    }
     HeadlessArmorTable types;
     // The original INI loader uses file order for network indices and separate saved IDs in objects.ddb.
     for (const auto &key : order["armor_types"]) {
@@ -430,6 +435,7 @@ HeadlessArmorTable Load_Armor(const GameDataFile &armor)
         int id = -100;
         const auto result = std::from_chars(saved.data(), saved.data() + saved.size(), id);
         HeadlessArmorType type{result.ec == std::errc{} && result.ptr == saved.data() + saved.size() ? id : -100, {}};
+        type.Soft = std::find(soft_armor.begin(), soft_armor.end(), name) != soft_armor.end();
         for (const auto &warhead : warheads) {
             type.Warheads.push_back({coefficient("scale_" + name, warhead, 1.0f),
                 coefficient("shield_" + name, warhead, 0.0f)});

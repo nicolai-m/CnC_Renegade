@@ -512,9 +512,10 @@ std::optional<HeadlessFireMode> Get_Fire_Mode(const EquipmentDefinitions &equipm
         std::isfinite(ammo.Speed) && ammo.Speed > 0 &&
         std::isfinite(ammo.Spread) && ammo.Spread >= 0 && ammo.Spread <= 1 &&
         ammo.Gravity == 0 && ammo.SprayCount <= (vehicle ? MaxVehicleProjectiles : 1) &&
-        ammo.SoftPierceLimit <= 1 && valid_tracking && valid_explosion) {
+        (vehicle || ammo.SoftPierceLimit <= 1) && valid_tracking && valid_explosion) {
         mode.Bullet = HeadlessBulletDefinition{ammo.Damage, static_cast<unsigned>(ammo.Warhead),
-            ammo.Range, ammo.Speed, ammo.Spread, ammo.Explosion, {}, std::max(1, ammo.SprayCount)};
+            ammo.Range, ammo.Speed, ammo.Spread, ammo.Explosion, {}, std::max(1, ammo.SprayCount),
+            std::max(1, ammo.SoftPierceLimit)};
         if (ammo.Tracking) {
             mode.Bullet->Homing = HeadlessHomingDefinition{ammo.TurnRate, ammo.RandomTrackingScale,
                 ammo.TerrainActivated, ammo.TimeActivated};

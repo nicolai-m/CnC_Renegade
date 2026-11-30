@@ -27,6 +27,7 @@ struct HeadlessBulletDefinition {
     int Explosion = 0;
     std::optional<HeadlessHomingDefinition> Homing;
     int ProjectileCount = 1;
+    int SoftPierceLimit = 1;
 };
 
 struct HeadlessExplosionDefinition {
@@ -112,6 +113,7 @@ struct HeadlessDamageRule {
 struct HeadlessArmorType {
     int SaveId = 0;
     std::vector<HeadlessDamageRule> Warheads;
+    bool Soft = false;
 };
 
 using HeadlessArmorTable = std::vector<HeadlessArmorType>;

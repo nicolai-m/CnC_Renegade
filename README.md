@@ -213,9 +213,13 @@ the preset ammunition cost once per shot. Both triggers share the burst limit
 from the primary ammo preset. Holding a trigger refreshes the counter when its
 randomized window expires. Releasing both triggers rearms the burst.
 Clients receive the active gunner's aim, trigger state and the vehicle's
-remaining ammunition. Soft-target penetration, including the Flame Tank's
-fire, and the original turret traverse limits and animation still need to be
-ported.
+remaining ammunition. The Flame Tank uses its original projectile count and
+soft-target penetration limit. After applying each hit, the server checks
+the target's skin and remaining shield against `[Soft_Armor]` in
+`armor.ini`. A hard target or static obstacle stops the projectile, and
+the server tracks already penetrated objects across simulation ticks.
+Persistent burn damage and the original turret traverse limits and animation
+still need to be ported.
 
 Infantry weapons and nearby C4 explosions damage placed ground vehicles and
 VTOL aircraft according to the vehicle's saved armor. Repair guns restore
@@ -284,7 +288,9 @@ The vehicle weapons fixture checks driver and gunner control, the driver
 override, ammunition across reloads and late joins, direct hits, homing on a
 moving target, and detonation at the end of flight. The burst case checks
 shared trigger limits, resuming held fire, rearming after release, and exact
-projectile and ammunition counts. Two original EA 1.038
+projectile and ammunition counts. The penetration case checks hard shields,
+continued travel when a shield breaks, the per-projectile target limit, and
+single-hit behavior across simulation ticks. Two original EA 1.038
 clients received the same damage updates when the Nod Buggy and GDI Humvee
 fired in the open and the GDI Orca fired its rockets and secondary machine gun
 while hovering on `C&C_Walls_Flying.mix`.

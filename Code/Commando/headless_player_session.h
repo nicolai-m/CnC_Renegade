@@ -123,6 +123,8 @@ private:
         std::optional<std::size_t> FiringVehicle;
         int Explosion = 0;
         std::optional<HomingFlight> Homing;
+        int SoftHitsRemaining = 1;
+        std::vector<int> PiercedObjects;
     };
 
     struct SoldierIntersection {
@@ -210,12 +212,14 @@ private:
     HomingFlight Acquire_Homing_Target(const Bullet &bullet, const HeadlessHomingDefinition &definition,
         const Vector3 &target) const;
     void Steer_Bullet(Bullet &bullet, float seconds);
-    bool Trace_Bullet(const Bullet &bullet, const Vector3 &end);
+    bool Trace_Bullet(Bullet &bullet, const Vector3 &end);
+    bool Pierce_Soft_Target(Bullet &bullet, int object, unsigned skin, unsigned shield_type, float shield) const;
     void Detonate_Bullet(const Bullet &bullet, const Vector3 &position, int victim = 0,
         const std::vector<int> &ejected_soldiers = {});
-    std::optional<SoldierIntersection> Cast_Soldiers(const LineSegClass &ray, int ignore_object, float limit) const;
+    std::optional<SoldierIntersection> Cast_Soldiers(const LineSegClass &ray, int ignore_object, float limit,
+        const std::vector<int> &pierced_objects = {}) const;
     std::optional<VehicleIntersection> Cast_Vehicles(const LineSegClass &ray, float limit,
-        std::optional<std::size_t> ignored_vehicle = std::nullopt) const;
+        std::optional<std::size_t> ignored_vehicle = std::nullopt, const std::vector<int> &pierced_objects = {}) const;
     void Apply_Soldier_Damage(int player_id, Peer &peer, const Offense &attack);
     void Apply_Vehicle_Damage(std::size_t index, const Offense &attack);
     void Apply_Building_Damage(std::size_t index, bool mct, const Offense &attack);
