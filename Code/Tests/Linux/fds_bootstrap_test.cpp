@@ -1160,9 +1160,10 @@ void Read_Vehicle(cPacket &packet, Join_Client_State &client, int object)
     Check(!Field<bool>(packet) && !Field<bool>(packet), "Unexpected vehicle HUD or visibility flag");
     const int driver = Field<int>(packet);
     Check((driver == -1 && team == PLAYERTYPE_NEUTRAL) ||
-        (team == PLAYERTYPE_NOD && std::any_of(client.Soldiers.begin(), client.Soldiers.end(), [=](const auto &soldier) {
-            return soldier.second == driver;
-        })), "Vehicle driver must refer to an introduced soldier");
+        ((team == PLAYERTYPE_NOD || team == PLAYERTYPE_GDI) &&
+            std::any_of(client.Soldiers.begin(), client.Soldiers.end(), [=](const auto &soldier) {
+                return soldier.second == driver;
+            })), "Vehicle driver must refer to an introduced soldier");
     client.VehicleDriver[object] = driver;
     Check(Field<int>(packet) == -1 && !Field<bool>(packet), "Unexpected second occupant or delivery");
     Read_Vehicle_Defense(packet, client, object);
@@ -2084,7 +2085,6 @@ void Check_Proximity_Combat(const HeadlessCollision &collision, const HeadlessJo
     pump([&] { return FirstJoinClient.Soldiers.size() == 2 && SecondJoinClient.GameDataTime; });
     const int owner = FirstJoinClient.Soldiers.at(1);
     const int enemy = FirstJoinClient.Soldiers.at(2);
-    const int terminal = FirstJoinClient.Buildings.at(301);
     const auto controls = [&](cConnection &client, int soldier, bool create, const Vector3 &aim,
                               ULONG buttons, ULONG trigger, bool moving) {
         const int peer = client.Get_Local_Id();
@@ -2097,19 +2097,58 @@ void Check_Proximity_Combat(const HeadlessCollision &collision, const HeadlessJo
     };
     constexpr ULONG select_mine = 1u << ControlClass::BOOLEAN_SELECT_WEAPON_7;
     constexpr ULONG use_weapon = 1u << ControlClass::BOOLEAN_WEAPON_USE;
-    const Vector3 aim(0, -8, 1.62f);
+    const bool vehicle_case = !collision.Level().Vehicles().empty();
+    // The ground aim lands near the parked vehicle and outside the opposing infantry's approach.
+    const Vector3 aim = vehicle_case ? Vector3(-2.45f, -0.8f, -1) : Vector3(0, -8, 1.62f);
     controls(first, owner, true, aim, select_mine | use_weapon, 2, false); // Select the second proximity mode.
     advance(12);
     pump([&] { return FirstJoinClient.SelectedWeapon.at(owner) == 625 &&
         SecondJoinClient.SelectedWeapon.at(owner) == 625; });
     Check(FirstJoinClient.Rounds.at(owner) == 2, "The technician did not receive the original mine grant");
     controls(first, owner, false, aim, 0, 1, false);
-    advance(3);
+    advance(vehicle_case ? 5 : 3);
     pump([&] {
         return FirstJoinClient.Charges.size() == 1 && FirstJoinClient.Charges.begin()->second.Stuck &&
             FirstJoinClient.Rounds.at(owner) == 1 && SecondJoinClient.Charges.size() == 1;
     });
     const int mine = FirstJoinClient.Charges.begin()->first;
+    if (vehicle_case) {
+        const int vehicle = FirstJoinClient.VehicleDriver.begin()->first;
+        constexpr ULONG action = 1u << ControlClass::BOOLEAN_ACTION;
+        const auto check_armed = [&] {
+            advance(12);
+            pump([&] { return true; });
+            Check(SecondJoinClient.Charges.count(mine) && SecondJoinClient.ExplosionOwners.empty(),
+                "The mine detonated before an opposing target entered its radius");
+        };
+        check_armed();
+        controls(first, owner, false, aim, action, 0, false);
+        pump([&] { return SecondJoinClient.VehicleDriver.at(vehicle) == owner; });
+        check_armed(); // Friendly fire is enabled for the fixture.
+        controls(first, owner, false, aim, action, 0, false);
+        pump([&] { return SecondJoinClient.VehicleDriver.at(vehicle) == -1; });
+        controls(second, enemy, true, {-8, 0, 0}, 0, 0, true);
+        advance(2);
+        controls(second, enemy, false, {-8, 0, 0}, 0, 0, true);
+        advance(2);
+        controls(second, enemy, false, {-8, 0, 0}, 0, 0, false);
+        check_armed(); // The opposing soldier can reach the seat from outside the radius.
+        controls(second, enemy, false, {-8, 0, 0}, action, 0, false);
+        pump([&] { return FirstJoinClient.VehicleDriver.at(vehicle) == enemy; });
+        advance(6);
+        pump([&] {
+            return FirstJoinClient.Deleted.count(mine) && SecondJoinClient.Deleted.count(mine) &&
+                FirstJoinClient.VehicleVitals.at(vehicle).Health < 128 &&
+                SecondJoinClient.VehicleVitals.at(vehicle).Health < 128 &&
+                !FirstJoinClient.ExplosionOwners.empty() && !SecondJoinClient.ExplosionOwners.empty();
+        });
+        for (const auto *client : {&FirstJoinClient, &SecondJoinClient}) {
+            Check(client->ExplosionOwners == std::vector<int>{owner} && client->Charges.empty(),
+                "The opposing vehicle must trigger exactly one explosion");
+        }
+        return;
+    }
+    const int terminal = FirstJoinClient.Buildings.at(301);
     Check(FirstJoinClient.Charges.at(mine).MCT && FirstJoinClient.Charges.at(mine).AttachedObject == terminal,
         "The proximity mine did not attach to the terminal");
 
@@ -2950,6 +2989,7 @@ int main(int argc, char **argv)
         const auto vehicle_combat_collision = HeadlessCollision::Load(std::move(vehicle_combat_level),
             [&](const std::string &name) { return vehicles_archive.Find(name); }, vehicles_archive.Find("vehicles.dep"));
         Check_Vehicle_Combat(vehicle_combat_collision, repair_join_data);
+        Check_Proximity_Combat(vehicle_combat_collision, proximity_join_data);
         const auto repair_mine_data = Load_Headless_Join_Data(838, repair_armor, core.Find("strings.tdb").value(),
             repair_archive.Find("objects.ddb").value(), std::nullopt, [](const std::string &) { return std::nullopt; },
             HeadlessSpawnCharacter::Technician);

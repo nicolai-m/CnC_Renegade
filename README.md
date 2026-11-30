@@ -156,11 +156,12 @@ Set `SpawnCharacter=Technician` to use the original Nod Technician and GDI
 Hotwire loadouts. Both start with five proximity mines. Select proximity C4
 and use primary fire to throw a mine. It uses the arming delay and trigger
 range in its ammo preset. The stock mine arms immediately and checks for
-opposing soldiers within three meters every quarter second. Remote charges
-and proximity mines share a limit of 30 per team. A new placement at that
-limit disarms the team's oldest mine or remote charge. Purchase terminals,
-vehicle-triggered proximity detection, and animated attachments still need
-to be ported.
+opposing soldiers and vehicles within three meters every quarter second.
+Vehicle triggers use the current position in three dimensions and the
+current team. Allied and neutral vehicles leave the mine armed. Remote
+charges and proximity mines share a limit of 30 per team. A new placement
+at that limit disarms the team's oldest mine or remote charge. Purchase
+terminals and animated attachments still need to be ported.
 
 Engineers and technicians can use their original unlimited-ammunition repair
 gun. The server applies the armor rules in `armor.ini` to its beam, including
@@ -237,7 +238,8 @@ until their owner triggers them, visibility for a late join, and disarming
 when the owner disconnects.
 The proximity fixture verifies the technician's ammunition grant, arming
 delay, selected trigger radius, late-join replication, and a single detonation
-when the opposing soldier moves into range.
+when an opposing soldier or vehicle enters the radius. Allied and neutral
+vehicles leave an armed mine in place.
 The repair fixture verifies the unlimited clip, capped repairs, scoring,
 the building repair setting, and disarming remote C4 and proximity mines.
 The vehicle fixture checks the legacy save pointer and packet layout, entry

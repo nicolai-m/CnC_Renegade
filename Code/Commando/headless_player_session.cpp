@@ -1034,12 +1034,26 @@ bool HeadlessPlayerSession::Charge_Triggers(Charge &charge, const Peer &owner, d
     // A stalled frame checks the current positions once and retains the polling schedule.
     charge.TriggerRemaining = ProximityCheckInterval - std::fmod(-charge.TriggerRemaining, ProximityCheckInterval);
     const float range_squared = charge.TriggerRange * charge.TriggerRange;
-    return std::any_of(Peers.begin(), Peers.end(), [&](const auto &entry) {
+    const auto is_nearby_enemy = [&](int team, const Vector3 &position) {
+        return Player_Types_Are_Enemies(charge.Team, team) &&
+            (position - charge.Position).Length2() <= range_squared;
+    };
+    if (std::any_of(Peers.begin(), Peers.end(), [&](const auto &entry) {
         const auto *soldier = Simulation.Find_Soldier(entry.first);
         return entry.second.Ready && !entry.second.Vehicle && soldier &&
-            Player_Types_Are_Enemies(charge.Team, soldier->PlayerType) &&
-            (soldier->Position - charge.Position).Length2() <= range_squared;
-    });
+            is_nearby_enemy(soldier->PlayerType, soldier->Position);
+    })) {
+        return true;
+    }
+    // The original scan includes vehicles and uses their current origin and team.
+    for (std::size_t index = 0; index < Vehicles.size(); ++index) {
+        const auto &vehicle = Vehicles[index];
+        if (vehicle.ObjectId != 0 &&
+            is_nearby_enemy(vehicle.PlayerType, Simulation.Vehicle_State(index).Transform.Get_Translation())) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void HeadlessPlayerSession::Advance_Charges(double seconds, float movement_seconds)
