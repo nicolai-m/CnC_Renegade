@@ -117,7 +117,7 @@ server stops accepting the soldier's inputs. After two seconds it deletes
 the old soldier and respawns the configured soldier class with the same team and fresh
 health, shield, and starting inventory. The player and round stay active.
 Set `IsFriendlyFirePermitted=yes` in `[Settings]` to enable damage to allies
-and their buildings. It defaults to off. Skeletal hit zones and vehicle damage
+and their buildings and vehicles. It defaults to off. Skeletal hit zones
 remain open.
 
 The server records kills and deaths on the player and team objects and sends
@@ -159,8 +159,8 @@ range in its ammo preset. The stock mine arms immediately and checks for
 opposing soldiers within three meters every quarter second. Remote charges
 and proximity mines share a limit of 30 per team. A new placement at that
 limit disarms the team's oldest mine or remote charge. Purchase terminals,
-vehicle-triggered proximity detection, vehicle repair, and animated
-attachments still need to be ported.
+vehicle-triggered proximity detection, and animated attachments still need
+to be ported.
 
 Engineers and technicians can use their original unlimited-ammunition repair
 gun. The server applies the armor rules in `armor.ini` to its beam, including
@@ -189,6 +189,12 @@ at 50 Hz, applies the W3D hull to static and dynamic contacts, and limits
 movement to the map bounds. Releasing the controls brings the aircraft to a
 hover. Use the action key to disembark after landing. An aircraft whose pilot
 disconnects descends with its engine off.
+
+Infantry weapons and nearby C4 explosions damage placed ground vehicles and
+VTOL aircraft according to the vehicle's saved armor. Repair guns restore
+the hull first and then the shield, even when `CanRepairBuildings=no`. At
+zero hull health the server releases the driver near the wreck, sends the
+original explosion, and removes the vehicle and its collision box.
 
 Driving and flight use simplified motion models. Suspension, aircraft pitch
 and roll, impact damage and pushing, passenger seats, vehicle weapons, and AI
@@ -242,6 +248,8 @@ The dynamic collision fixture checks infantry and vehicle contacts, cars
 moving toward each other, and a car stopping at a parked aircraft.
 The flight case checks takeoff, turn and strafe updates, the map ceiling,
 hover after input timeout, late joins, landing, and pilot disconnects.
+The vehicle combat case checks hull and shield damage, repair order and limits,
+driver ejection, explosion damage, and removal for late joiners.
 
 On Linux arm64 and with the Linux amd64 build running under QEMU, graphical EA
 1.038 Windows clients loaded `C&C_Field.mix`, spawned and displayed another
