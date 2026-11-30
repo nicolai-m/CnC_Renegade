@@ -78,6 +78,7 @@ void HeadlessPlayerSession::Set_Combat_Rules(const HeadlessJoinData &data, bool 
 {
     Armor = &data.Armor;
     Explosions = &data.Explosions;
+    VehicleWeapons = &data.VehicleWeapons;
     FriendlyFire = friendly_fire;
     CanRepairBuildings = repair_buildings;
     ArmorEncoder.Init(0, std::max<std::size_t>(1, Armor->size()), 1);
@@ -263,6 +264,12 @@ void HeadlessPlayerSession::Initialize_Map_Objects()
         Vehicles.push_back({vehicle.Health > 0 ? Allocate_Network_Object() : 0, vehicle.PlayerType,
             vehicle.Health, vehicle.Shield, Armor ? Headless_Armor_Index(*Armor, vehicle.SkinSaveId) : 0,
             Armor ? Headless_Armor_Index(*Armor, vehicle.ShieldSaveId) : 0});
+        if (vehicle.UsesVehiclePhysics && VehicleWeapons) {
+            const auto weapon = VehicleWeapons->find(vehicle.DefinitionId);
+            if (weapon != VehicleWeapons->end()) {
+                Vehicles.back().Weapon = weapon->second;
+            }
+        }
     }
 }
 
@@ -446,14 +453,21 @@ bool HeadlessPlayerSession::Read_Control(cPacket &packet, int peer_id, Peer &pee
         return true;
     }
     if (peer.Vehicle) {
-        const auto &vehicle = Simulation.Vehicle_State(*peer.Vehicle);
+        const auto index = *peer.Vehicle;
+        const auto &vehicle = Simulation.Vehicle_State(index);
         if (vehicle.Driver() == peer_id) {
-            Simulation.Set_Vehicle_Input(*peer.Vehicle, Vector3(analog[ControlClass::ANALOG_MOVE_FORWARD],
+            Simulation.Set_Vehicle_Input(index, Vector3(analog[ControlClass::ANALOG_MOVE_FORWARD],
                 analog[ControlClass::ANALOG_MOVE_LEFT], analog[ControlClass::ANALOG_MOVE_UP]),
                 analog[ControlClass::ANALOG_TURN_LEFT]);
-            peer.InputRemaining = InputTimeout;
+            if (one_time & (1u << ControlClass::BOOLEAN_VEHICLE_TOGGLE_GUNNER)) {
+                Vehicles[index].DriverIsGunner = !Vehicles[index].DriverIsGunner;
+            }
         }
-        peer.Target = vehicle.Transform.Get_Translation() + relative_target;
+        peer.Target = Simulation.Find_Soldier(peer_id)->Position + relative_target;
+        peer.InputRemaining = InputTimeout;
+        peer.FireControls = fire_controls;
+        peer.ReloadRequested |= Vehicle_Gunner(index) == peer_id &&
+            (one_time & (1u << ControlClass::BOOLEAN_WEAPON_RELOAD));
         return true;
     }
     Vector2 forward(relative_target.X, relative_target.Y);
@@ -471,8 +485,7 @@ bool HeadlessPlayerSession::Read_Control(cPacket &packet, int peer_id, Peer &pee
     const auto previous_slot = peer.WeaponSlot;
     Select_Weapon(peer, one_time);
     if (peer.WeaponSlot != previous_slot) {
-        peer.WeaponAction = WeaponState::Switching;
-        peer.WeaponTimeRemaining = WeaponSwitchSeconds;
+        peer.WeaponAction = {WeaponState::Switching, WeaponSwitchSeconds};
         peer.ReloadRequested = false;
     }
     if (peer.WeaponSlot != 0 && (one_time & (1u << ControlClass::BOOLEAN_WEAPON_USE))) {
@@ -539,6 +552,9 @@ bool HeadlessPlayerSession::Use_Vehicle(int peer_id, Peer &peer)
         peer.InputRemaining = {};
         vehicle.PlayerType = soldier.PlayerType;
         vehicle.PublishAircraftLanding = false;
+        if (seat == state.Seats.begin()) {
+            vehicle.DriverIsGunner = false;
+        }
         peer.Target = position + state.Transform.Get_X_Vector();
         Simulation.Set_Vehicle_Seat(index, seat - state.Seats.begin(), peer_id, position);
         Broadcast_Vehicle(index, NetworkObjectClass::BIT_RARE);
@@ -563,6 +579,8 @@ bool HeadlessPlayerSession::Release_Occupant(int peer_id, Peer &peer, VehicleExi
     const auto feet = destroyed ? Simulation.Find_Wreck_Exit(index, seat) : exit.value_or(peer.VehicleExit);
     peer.Vehicle.reset();
     peer.InputRemaining = {};
+    peer.FireControls = 0;
+    peer.ReloadRequested = false;
     peer.Target = feet + Vector3(peer.Forward.X, peer.Forward.Y, SoldierEyeHeight);
     Simulation.Set_Vehicle_Seat(index, seat, 0, feet, !destroyed);
     if (std::none_of(seats.begin(), seats.end(), [](int occupant) { return occupant != 0; })) {
@@ -594,52 +612,61 @@ void HeadlessPlayerSession::Advance_Weapon(int player_id, Peer &peer, float seco
         return;
     }
     auto &weapon = peer.Weapons[peer.WeaponSlot - 1];
-    if (!weapon.PrimaryFire) {
+    Advance_Weapon(weapon, peer.WeaponAction, seconds, fire_controls, reload, [&](const auto &mode, bool) {
+        if (mode.Bullet) {
+            const auto &soldier = *Simulation.Find_Soldier(player_id);
+            const auto start = soldier.Position + Vector3(0, 0, SoldierEyeHeight);
+            Fire_Bullet(peer, soldier.PlayerType, start, peer.Target - start, *mode.Bullet);
+        } else if (mode.Charge) {
+            Throw_Charge(player_id, peer, *mode.Charge, weapon.DetonationMode);
+        }
+    });
+}
+
+template<class Fire>
+void HeadlessPlayerSession::Advance_Weapon(HeadlessSpawnWeapon &weapon, WeaponCycle &cycle, float seconds,
+    ULONG fire_controls, bool reload, Fire fire)
+{
+    if (!weapon.PrimaryFire && !weapon.SecondaryFire) {
         return;
     }
     const HeadlessFireMode *mode = nullptr;
-    if (fire_controls & FirePrimary) {
+    if ((fire_controls & FirePrimary) && weapon.PrimaryFire) {
         mode = &*weapon.PrimaryFire;
     } else if ((fire_controls & FireSecondary) && weapon.SecondaryFire) {
         mode = &*weapon.SecondaryFire;
     }
     const auto start_reload = [&] {
-        peer.WeaponAction = WeaponState::Reloading;
-        peer.WeaponTimeRemaining = weapon.ReloadSeconds;
+        cycle = {WeaponState::Reloading, weapon.ReloadSeconds};
     };
     const bool can_reload = weapon.ClipSize > 0 && weapon.ReserveRounds != 0;
-    if (reload && peer.WeaponAction == WeaponState::Ready && can_reload) {
+    if (reload && cycle.State == WeaponState::Ready && can_reload) {
         start_reload();
     }
     while (seconds > 0) {
-        if (peer.WeaponAction == WeaponState::Ready) {
+        if (cycle.State == WeaponState::Ready) {
             if (weapon.ClipRounds == 0 && weapon.ReserveRounds != 0 && weapon.ClipSize > 0) {
                 start_reload();
             } else if (mode && weapon.ClipRounds != 0) {
-                peer.WeaponAction = WeaponState::Charging;
-                peer.WeaponTimeRemaining = mode->ChargeSeconds;
+                cycle = {WeaponState::Charging, mode->ChargeSeconds};
             } else {
                 return;
             }
         }
-        if (peer.WeaponTimeRemaining > seconds) {
-            peer.WeaponTimeRemaining -= seconds;
+        if (cycle.Remaining > seconds) {
+            cycle.Remaining -= seconds;
             return;
         }
-        seconds -= peer.WeaponTimeRemaining;
-        switch (peer.WeaponAction) {
+        seconds -= cycle.Remaining;
+        switch (cycle.State) {
         case WeaponState::Charging:
-            peer.WeaponAction = WeaponState::Firing;
-            peer.WeaponTimeRemaining = mode ? mode->ShotInterval : weapon.PrimaryFire->ShotInterval;
+            cycle = {WeaponState::Firing, mode ? mode->ShotInterval :
+                (weapon.PrimaryFire ? weapon.PrimaryFire->ShotInterval : weapon.SecondaryFire->ShotInterval)};
             if (mode) {
                 if (weapon.ClipRounds > 0) {
                     weapon.ClipRounds = std::max(0, weapon.ClipRounds - mode->RoundCost);
                 }
-                if (mode->Bullet) {
-                    Fire_Bullet(player_id, peer, *mode->Bullet);
-                } else if (mode->Charge) {
-                    Throw_Charge(player_id, peer, *mode->Charge, weapon.DetonationMode);
-                }
+                fire(*mode, weapon.PrimaryFire && mode == &*weapon.PrimaryFire);
             }
             continue;
         case WeaponState::Reloading: {
@@ -654,16 +681,83 @@ void HeadlessPlayerSession::Advance_Weapon(int player_id, Peer &peer, float seco
         default:
             break;
         }
-        peer.WeaponAction = WeaponState::Ready;
-        peer.WeaponTimeRemaining = 0;
+        cycle = {WeaponState::Ready};
     }
 }
 
-void HeadlessPlayerSession::Fire_Bullet(int player_id, const Peer &peer, const HeadlessBulletDefinition &definition)
+int HeadlessPlayerSession::Vehicle_Gunner(std::size_t index) const
 {
-    const auto &soldier = *Simulation.Find_Soldier(player_id);
-    const auto start = soldier.Position + Vector3(0, 0, SoldierEyeHeight);
-    Vector3 direction = peer.Target - start;
+    const auto &state = Simulation.Vehicle_State(index);
+    if (state.Seats.size() > 1 && state.Seats[1] != 0 && !Vehicles[index].DriverIsGunner) {
+        return state.Seats[1];
+    }
+    return state.Driver();
+}
+
+ULONG HeadlessPlayerSession::Vehicle_Triggers(const VehicleState &vehicle, const Peer *gunner)
+{
+    if (!vehicle.Weapon || !gunner || !gunner->Ready) {
+        return 0;
+    }
+    const ULONG available = (vehicle.Weapon->PrimaryFire ? FirePrimary : 0) |
+        (vehicle.Weapon->SecondaryFire ? FireSecondary : 0);
+    return gunner->FireControls & available;
+}
+
+void HeadlessPlayerSession::Advance_Vehicle_Weapon(std::size_t index, HeadlessSimulation::Clock::duration elapsed)
+{
+    auto &vehicle = Vehicles[index];
+    if (!vehicle.Weapon || vehicle.ObjectId == 0) {
+        return;
+    }
+    const auto found = Peers.find(Vehicle_Gunner(index));
+    auto *gunner = found != Peers.end() && found->second.Ready ? &found->second : nullptr;
+    const auto held = gunner ? std::min(elapsed, gunner->InputRemaining) : HeadlessSimulation::Clock::duration{};
+    const auto fire = [&](const HeadlessFireMode &mode, bool primary) {
+        Fire_Vehicle_Bullet(index, *gunner, *mode.Bullet, primary);
+    };
+    if (held > HeadlessSimulation::Clock::duration::zero()) {
+        Advance_Weapon(*vehicle.Weapon, vehicle.WeaponAction, std::chrono::duration<float>(held).count(),
+            Vehicle_Triggers(vehicle, gunner), std::exchange(gunner->ReloadRequested, false), fire);
+    }
+    Advance_Weapon(*vehicle.Weapon, vehicle.WeaponAction, std::chrono::duration<float>(elapsed - held).count(),
+        0, false, fire);
+}
+
+void HeadlessPlayerSession::Fire_Vehicle_Bullet(std::size_t index, const Peer &gunner,
+    const HeadlessBulletDefinition &definition, bool primary)
+{
+    auto &vehicle = Vehicles[index];
+    const auto &pose = Simulation.Vehicle_State(index).Transform;
+    const auto &mount = Simulation.Map_Collision().Vehicle_Weapon_Mount(index);
+    const std::size_t first = primary ? 0 : 2;
+    auto muzzle = mount.Muzzles[first + (vehicle.ShotsFired++ & 1u)];
+    if (!muzzle) {
+        muzzle = mount.Muzzles[first] ? mount.Muzzles[first] : mount.Muzzles[0];
+    }
+    auto start = pose * Vector3(0, 0, 0.8f);
+    auto direction = gunner.Target - start;
+    if (muzzle) {
+        if (mount.Turret) {
+            Vector3 target;
+            Matrix3D::Inverse_Transform_Vector(pose, gunner.Target, &target);
+            const auto aim = target - *mount.Turret;
+            Matrix3D yaw(true);
+            yaw.Rotate_Z(std::atan2(aim.Y, aim.X));
+            start = pose * (*mount.Turret + yaw * (muzzle->Get_Translation() - *mount.Turret));
+            direction = gunner.Target - start;
+        } else {
+            const auto world_muzzle = pose * *muzzle;
+            start = world_muzzle.Get_Translation();
+            direction = world_muzzle.Get_X_Vector();
+        }
+    }
+    Fire_Bullet(gunner, vehicle.PlayerType, start, direction, definition, index);
+}
+
+void HeadlessPlayerSession::Fire_Bullet(const Peer &peer, int team, const Vector3 &start, Vector3 direction,
+    const HeadlessBulletDefinition &definition, std::optional<std::size_t> vehicle)
+{
     if (direction.Length2() < 0.0001f) {
         return;
     }
@@ -678,8 +772,8 @@ void HeadlessPlayerSession::Fire_Bullet(int player_id, const Peer &peer, const H
         const auto up = Vector3::Cross_Product(right, direction);
         direction = direction * std::cos(angle) + (right * std::cos(theta) + up * std::sin(theta)) * std::sin(angle);
     }
-    Bullet bullet{{peer.SoldierObject, soldier.PlayerType, definition.Damage, definition.Warhead},
-        start, direction, definition.Speed, definition.Range * 1.2f};
+    Bullet bullet{{peer.SoldierObject, team, definition.Damage, definition.Warhead},
+        start, direction, definition.Speed, definition.Range * 1.2f, vehicle, definition.Explosion};
     if (definition.Speed >= InstantBulletSpeed) {
         Trace_Bullet(bullet, start + direction * definition.Range);
     } else if (Bullets.size() < MaxActiveBullets) {
@@ -698,7 +792,7 @@ bool HeadlessPlayerSession::Trace_Bullet(const Bullet &bullet, const Vector3 &en
     const float terrain_fraction = terrain ? terrain->Fraction : 1.0f;
     const auto target = Cast_Soldiers(ray, bullet.Attack.ShooterObject, terrain_fraction);
     const float solid_fraction = target ? target->Fraction : terrain_fraction;
-    const auto vehicle = Cast_Vehicles(ray, solid_fraction);
+    const auto vehicle = Cast_Vehicles(ray, solid_fraction, bullet.FiringVehicle);
     float charge_fraction = vehicle ? vehicle->Fraction : solid_fraction;
     auto charge = Charges.end();
     for (auto it = Charges.begin(); it != Charges.end(); ++it) {
@@ -714,6 +808,19 @@ bool HeadlessPlayerSession::Trace_Bullet(const Bullet &bullet, const Vector3 &en
         charge = it;
         charge_fraction = hit.Fraction;
     }
+    const auto prior_wrecks = VehicleExplosions.size();
+    const auto impact = [&](float fraction, int victim = 0) {
+        if (bullet.Explosion > 0) {
+            const auto &blast = Explosions->at(bullet.Explosion);
+            Vector3 position;
+            ray.Compute_Point(fraction, &position);
+            Send_Explosion(blast.Id, position, bullet.Attack.ShooterObject);
+            const auto ejected = VehicleExplosions.size() > prior_wrecks ?
+                VehicleExplosions[prior_wrecks].EjectedSoldiers : std::vector<int>{};
+            Apply_Blast(blast, position, bullet.Attack.ShooterObject, bullet.Attack.Team, victim, ejected);
+        }
+        return true;
+    };
     if (charge != Charges.end()) {
         // An attached charge must not shield its host from a shot.
         if (charge->AttachedVehicle) {
@@ -725,22 +832,24 @@ bool HeadlessPlayerSession::Trace_Bullet(const Bullet &bullet, const Vector3 &en
         if (Apply_Charge_Damage(*charge, bullet.Attack)) {
             Charges.erase(charge);
         }
-        return true;
+        return impact(charge_fraction);
     }
     if (vehicle) {
+        const int victim = Vehicles[vehicle->Index].ObjectId;
         Apply_Vehicle_Damage(vehicle->Index, bullet.Attack);
-        return true;
+        return impact(vehicle->Fraction, victim);
     }
     if (target) {
         Apply_Soldier_Damage(target->PeerId, Peers.at(target->PeerId), bullet.Attack);
-        return true;
+        return impact(target->Fraction, Peers.at(target->PeerId).SoldierObject);
     }
     if (terrain) {
         if (const auto owner = collision.Building_For_Object(terrain->ObjectIndex)) {
             Apply_Building_Damage(*owner, collision.Level().Static_Objects()[terrain->ObjectIndex].MCT, bullet.Attack);
         }
+        return impact(terrain->Fraction);
     }
-    return terrain.has_value();
+    return false;
 }
 
 std::optional<HeadlessPlayerSession::SoldierIntersection> HeadlessPlayerSession::Cast_Soldiers(
@@ -1347,6 +1456,9 @@ void HeadlessPlayerSession::Advance(HeadlessSimulation::Clock::duration elapsed)
     const float movement_seconds = std::chrono::duration<float>(weapon_elapsed).count();
     Advance_Bullets(movement_seconds);
     Advance_Charges(std::chrono::duration<double>(elapsed).count(), movement_seconds);
+    for (std::size_t index = 0; index < Vehicles.size(); ++index) {
+        Advance_Vehicle_Weapon(index, weapon_elapsed);
+    }
     for (auto &[id, peer] : Peers) {
         if (peer.Ready && peer.Health > 0 && !peer.Vehicle) {
             const auto held = std::min(weapon_elapsed, peer.InputRemaining);
@@ -1359,6 +1471,7 @@ void HeadlessPlayerSession::Advance(HeadlessSimulation::Clock::duration elapsed)
             if (peer.InputRemaining == Duration::zero()) {
                 peer.MoveAxes.Set(0, 0);
                 peer.FireControls = 0;
+                peer.ReloadRequested = false;
                 if (!peer.Vehicle) {
                     Simulation.Set_Move_Input(id, peer.MoveAxes);
                 } else if (Simulation.Vehicle_State(*peer.Vehicle).Driver() == id) {
@@ -1383,7 +1496,7 @@ void HeadlessPlayerSession::Advance(HeadlessSimulation::Clock::duration elapsed)
             if (std::exchange(vehicle.DefenseChanged, false)) {
                 Broadcast_Vehicle(index, NetworkObjectClass::BIT_OCCASIONAL);
             }
-            if (state.Driver() != 0 || state.Falling) {
+            if (state.Driver() != 0 || state.Falling || (vehicle.Weapon && Vehicle_Gunner(index) != 0)) {
                 Broadcast_Vehicle(index, NetworkObjectClass::BIT_FREQUENT);
             } else if (std::exchange(vehicle.PublishAircraftLanding, false)) {
                 // Finish the unreliable motion stream as well as reliably publishing the parked pose.
@@ -1457,7 +1570,7 @@ void HeadlessPlayerSession::Send_Vehicle(std::size_t index, int recipient, BYTE 
     if ((dirty & NetworkObjectClass::BIT_OCCASIONAL) == NetworkObjectClass::BIT_OCCASIONAL) {
         Write_Defense(packet, vehicle.Health, vehicle.Shield, vehicle.ShieldType);
     }
-    packet.Add(0); // Total rounds in the vehicle weapon.
+    packet.Add(vehicle.Weapon ? vehicle.Weapon->Total_Rounds() : 0);
     if (definition.UsesVehiclePhysics) {
         packet.Add(driver != nullptr);
         Write_Position(packet, position);
@@ -1477,9 +1590,11 @@ void HeadlessPlayerSession::Send_Vehicle(std::size_t index, int recipient, BYTE 
         write_scaled(VehicleAngularVelocityEncoder, 0);
         write_scaled(VehicleAngularVelocityEncoder, state.YawRate);
     }
-    packet.Add(false); // DriverIsGunner override.
-    const auto target = driver ? driver->Target : position + state.Transform.Get_X_Vector();
-    Write_Smart_Frequent(packet, target, 0, state.Input, state.Steering);
+    packet.Add(vehicle.DriverIsGunner);
+    const int gunner_id = Vehicle_Gunner(index);
+    const auto *gunner = gunner_id != 0 ? &Peers.at(gunner_id) : nullptr;
+    const auto target = gunner ? gunner->Target : position + state.Transform.Get_X_Vector();
+    Write_Smart_Frequent(packet, target, Vehicle_Triggers(vehicle, gunner), state.Input, state.Steering);
     Connection.Send_Packet_To_Individual(packet, recipient,
         dirty == NetworkObjectClass::BIT_FREQUENT ? SEND_UNRELIABLE : SEND_RELIABLE);
 }
@@ -1548,11 +1663,13 @@ void HeadlessPlayerSession::Write_Frequent(cPacket &packet, int peer_id, const P
     const auto &soldier = *Simulation.Find_Soldier(peer_id);
     packet.Add(peer.Vehicle.has_value());
     if (peer.Vehicle) {
-        const auto &vehicle = Simulation.Vehicle_State(*peer.Vehicle);
+        const auto index = *peer.Vehicle;
+        const auto &vehicle = Simulation.Vehicle_State(index);
+        const ULONG triggers = Vehicle_Triggers(Vehicles[index], Vehicle_Gunner(index) == peer_id ? &peer : nullptr);
         if (vehicle.Driver() == peer_id) {
-            Write_Smart_Frequent(packet, peer.Target, 0, vehicle.Input, vehicle.Steering);
+            Write_Smart_Frequent(packet, peer.Target, triggers, vehicle.Input, vehicle.Steering);
         } else {
-            Write_Smart_Frequent(packet, peer.Target, 0, Vector3(0, 0, 0));
+            Write_Smart_Frequent(packet, peer.Target, triggers, Vector3(0, 0, 0));
         }
         return;
     }

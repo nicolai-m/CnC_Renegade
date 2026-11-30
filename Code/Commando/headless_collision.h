@@ -2,6 +2,7 @@
 #ifndef HEADLESS_COLLISION_H
 #define HEADLESS_COLLISION_H
 
+#include <array>
 #include <functional>
 #include <memory>
 
@@ -32,6 +33,12 @@ public:
         bool StartsInside;
     };
 
+    struct VehicleWeaponMount {
+        std::array<std::optional<Matrix3D>, 4> Muzzles;
+        std::optional<Vector3> Turret;
+        std::vector<Vector3> Seats;
+    };
+
     static HeadlessCollision Load(HeadlessLevel level, const FindAsset &find_asset,
         const std::optional<GameDataFile> &map_dependencies);
 
@@ -39,6 +46,7 @@ public:
     std::size_t Collider_Count() const { return ColliderCount; }
     std::size_t Incomplete_Object_Count() const { return IncompleteObjects; }
     const OBBoxClass &Vehicle_Hull(std::size_t index) const { return VehicleHulls[index]; }
+    const VehicleWeaponMount &Vehicle_Weapon_Mount(std::size_t index) const { return VehicleWeaponMounts[index]; }
 
     // Cast against static W3D geometry, using a mask from coltype.h.
     std::optional<RayHit> Cast_Ray(const Vector3 &start, const Vector3 &end, unsigned mask,
@@ -68,6 +76,7 @@ private:
     std::vector<std::vector<Collider>> Objects;
     std::vector<std::optional<std::size_t>> BuildingOwners;
     std::vector<OBBoxClass> VehicleHulls;
+    std::vector<VehicleWeaponMount> VehicleWeaponMounts;
     std::size_t ColliderCount = 0;
     std::size_t IncompleteObjects = 0;
 };

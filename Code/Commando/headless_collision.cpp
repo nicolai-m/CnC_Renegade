@@ -188,12 +188,17 @@ struct HeadlessCollision::Loader {
         bool Supported = true;
     };
 
+    struct Hierarchy {
+        std::vector<Matrix3D> Pose;
+        std::vector<std::string> Pivots;
+    };
+
     const FindAsset &Find;
     const std::optional<GameDataFile> &Dependencies;
     std::vector<std::string> Ancestors;
     std::unordered_set<std::string> LoadedFiles;
     std::unordered_map<std::string, Model> Models;
-    std::unordered_map<std::string, std::vector<Matrix3D>> Hierarchies;
+    std::unordered_map<std::string, Hierarchy> Hierarchies;
     bool LoadedDependencies = false;
 
     Loader(const FindAsset &find, const std::optional<GameDataFile> &dependencies)
@@ -310,7 +315,8 @@ struct HeadlessCollision::Loader {
             "Invalid W3D hierarchy counts");
         const bool add_root = header->Version < W3D_MAKE_VERSION(3, 0);
         // HTreeClass::Base_Update uses the instance transform for pivot zero.
-        std::vector<Matrix3D> pose{Matrix3D(true)};
+        Hierarchy hierarchy{{Matrix3D(true)}, {""}};
+        auto &pose = hierarchy.Pose;
         pose.reserve(pivots->size() + add_root);
         for (std::size_t i = add_root ? 0 : 1; i < pivots->size(); ++i) {
             const auto &pivot = (*pivots)[i];
@@ -320,8 +326,9 @@ struct HeadlessCollision::Loader {
             reader.Require(parent < pose.size() && Finite(position) && std::isfinite(rot[0]) &&
                 std::isfinite(rot[1]) && std::isfinite(rot[2]) && std::isfinite(rot[3]), "Invalid W3D pivot");
             pose.push_back(pose[parent] * Matrix3D(Quaternion(rot[0], rot[1], rot[2], rot[3]), position));
+            hierarchy.Pivots.push_back(Name(pivot.Name));
         }
-        Hierarchies.try_emplace(Name(header->Name), std::move(pose));
+        Hierarchies.try_emplace(Name(header->Name), std::move(hierarchy));
     }
 
     void Read_Hmodel(ChunkReader &reader)
@@ -438,7 +445,7 @@ struct HeadlessCollision::Loader {
         }
     }
 
-    const std::vector<Matrix3D> *Find_Pose(const std::string &name)
+    const Hierarchy *Find_Hierarchy(const std::string &name)
     {
         if (name.empty()) {
             return nullptr;
@@ -480,13 +487,42 @@ struct HeadlessCollision::Loader {
             if (part.Bone == 0) {
                 return local;
             }
-            if (const auto *pose = Find_Pose(model->second.Hierarchy); pose && part.Bone < pose->size()) {
+            if (const auto *bones = Find_Hierarchy(model->second.Hierarchy); bones && part.Bone < bones->Pose.size()) {
                 OBBoxClass hull;
-                OBBoxClass::Transform((*pose)[part.Bone], local, &hull);
+                OBBoxClass::Transform(bones->Pose[part.Bone], local, &hull);
                 return hull;
             }
         }
         return fallback;
+    }
+
+    VehicleWeaponMount Find_Weapon_Mount(const std::string &name, int seats)
+    {
+        VehicleWeaponMount mount;
+        mount.Seats.resize(seats, Vector3(0, 0, 0));
+        const auto model = Models.find(name);
+        const auto *bones = model == Models.end() ? nullptr : Find_Hierarchy(model->second.Hierarchy);
+        if (!bones) {
+            return mount;
+        }
+        const auto pivot = [&](const std::string &key) -> std::optional<Matrix3D> {
+            const auto found = std::find(bones->Pivots.begin(), bones->Pivots.end(), key);
+            return found == bones->Pivots.end() ? std::nullopt :
+                std::optional<Matrix3D>(bones->Pose[found - bones->Pivots.begin()]);
+        };
+        const std::array<std::string, 4> muzzles{"muzzlea0", "muzzlea1", "muzzleb0", "muzzleb1"};
+        for (std::size_t i = 0; i < muzzles.size(); ++i) {
+            mount.Muzzles[i] = pivot(muzzles[i]);
+        }
+        if (const auto turret = pivot("turret")) {
+            mount.Turret = turret->Get_Translation();
+        }
+        for (int i = 0; i < seats; ++i) {
+            if (const auto seat = pivot("seat" + std::to_string(i))) {
+                mount.Seats[i] = seat->Get_Translation();
+            }
+        }
+        return mount;
     }
 
     bool Add_Model(const std::string &name, const Matrix3D &transform, std::vector<Collider> &colliders)
@@ -520,14 +556,14 @@ struct HeadlessCollision::Loader {
             return true;
         }
 
-        const auto *pose = Find_Pose(model.Hierarchy);
+        const auto *bones = Find_Hierarchy(model.Hierarchy);
         Ancestors.push_back(name);
         bool complete = true;
         for (const auto &part : model.Parts) {
             if (part.Bone == 0) {
                 complete &= Add_Model(part.Name, transform, colliders);
-            } else if (pose && part.Bone < pose->size()) {
-                complete &= Add_Model(part.Name, transform * (*pose)[part.Bone], colliders);
+            } else if (bones && part.Bone < bones->Pose.size()) {
+                complete &= Add_Model(part.Name, transform * bones->Pose[part.Bone], colliders);
             } else {
                 complete = false;
             }
@@ -594,9 +630,12 @@ HeadlessCollision HeadlessCollision::Load(HeadlessLevel level, const FindAsset &
     }
     const auto &vehicles = collision.Scene.Vehicles();
     collision.VehicleHulls.reserve(vehicles.size());
+    collision.VehicleWeaponMounts.reserve(vehicles.size());
     for (const auto &vehicle : vehicles) {
-        collision.VehicleHulls.push_back(vehicle.UsesVehiclePhysics ? loader.Find_Vehicle_Hull(Fold_Name(vehicle.Model)) :
+        const auto name = Fold_Name(vehicle.Model);
+        collision.VehicleHulls.push_back(vehicle.UsesVehiclePhysics ? loader.Find_Vehicle_Hull(name) :
             OBBoxClass(Vector3(0, 0, 0), Vector3(1, 1, 1)));
+        collision.VehicleWeaponMounts.push_back(loader.Find_Weapon_Mount(name, vehicle.Seats));
     }
     return collision;
 }

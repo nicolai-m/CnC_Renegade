@@ -17,6 +17,7 @@ struct HeadlessBulletDefinition {
     float Range;
     float Speed;
     float Spread;
+    int Explosion = 0;
 };
 
 struct HeadlessExplosionDefinition {
@@ -108,6 +109,7 @@ struct HeadlessJoinData {
     HeadlessArmorTable Armor;
     std::array<HeadlessSoldierPreset, 2> Soldiers; // Nod, GDI.
     std::map<int, HeadlessExplosionDefinition> Explosions;
+    std::map<int, HeadlessSpawnWeapon> VehicleWeapons;
 };
 
 enum class HeadlessSpawnCharacter { Minigunner, Engineer, Technician };

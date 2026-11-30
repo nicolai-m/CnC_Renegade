@@ -376,7 +376,7 @@ void Check_Soldier_Simulation(const HeadlessCollision &collision)
         "A soldier who walks off the terrain should fall");
 }
 
-std::string Definitions(bool with_repair_weapon = false)
+std::string Definitions(bool with_repair_weapon = false, bool with_vehicle_weapon = false)
 {
     auto definition = [](sint32 id, sint32 team) {
         return Chunk(CHUNKID_SPAWNER_DEF, Chunk(0x00100101,
@@ -475,12 +475,21 @@ std::string Definitions(bool with_repair_weapon = false)
     const std::array<float, 15> entry_zone{1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1.4f, 1.1f, 1.0f};
     const std::array<float, 12> exit_transform{1, 0, 0, 0.5f, 0, 1, 0, -0.65f, 0, 0, 1, 0};
     const auto vehicle = [&](sint32 preset, sint32 type) {
+        const auto armament = with_vehicle_weapon && preset == 310 ?
+            Chunk(418001830, Micro(11, sint32{602}) + Micro(12, sint32{6}), false) : "";
         return Chunk(CHUNKID_GAME_OBJECT_DEF_VEHICLE, Chunk(0x00100101,
             Chunk(0x100, Micro(1, preset), false) +
+            armament +
             Chunk(909991657, Micro(20, sint32{651}), false) +
             Chunk(930991657, Micro(1, type) + Micro(32, sint32{2}), false) +
             Chunk(0x11051106, Micro(1, sint32{8}) + Micro(2, entry_zone), false) +
             Chunk(0x11051106, Micro(1, sint32{9}) + Micro(4, exit_transform), false)));
+    };
+    const auto vehicle_ammo = [](sint32 id, sint32 explosion) {
+        return Chunk(CHUNKID_AMMO_DEF, Chunk(0x00100101,
+            Chunk(1206091430, Chunk(0x100, Micro(1, id), false)) +
+            Chunk(1206091429, Micro(3, sint32{0}) + Micro(4, 20.0f) + Micro(5, 30.0f) + Micro(6, 400.0f) +
+                Micro(24, explosion) + Micro(31, sint32{1}) + Micro(48, 2.0f), false)));
     };
     return Chunk(CHUNKID_SAVELOAD_DEFMGR, Chunk(0x101,
         definition(100, PLAYERTYPE_NOD) + definition(200, PLAYERTYPE_GDI) + vehicle(310, 0) + vehicle(311, 3) +
@@ -494,7 +503,8 @@ std::string Definitions(bool with_repair_weapon = false)
         weapon(624, 1, 1, 7, 0, 646, 646) + weapon(625, 1, 1, 7, 0, 647, 647) + mine_powerup +
         thrown_charge + charge_physics + charge_ammo + remote_ammo + proximity_ammo + charge_explosion +
         weapon(626, -1, -1, 4, 3, 648, 648) + repair_powerup + repair_ammo + disarm_ammo + disarm_effect +
-        wreck_explosion));
+        wreck_explosion + (with_vehicle_weapon ?
+            weapon(602, 2, 4, 3, 1, 652, 653) + vehicle_ammo(652, 0) + vehicle_ammo(653, 643) : "")));
 }
 
 struct ArchiveEntry {
@@ -872,6 +882,9 @@ struct Join_Client_State {
         float YawRate;
         bool Engine;
         ULONG Axes;
+        int Rounds;
+        bool DriverIsGunner;
+        ULONG Fire;
     };
     std::map<int, VehicleFrame> VehicleFrames;
     std::set<int> SeatedSoldiers;
@@ -1076,7 +1089,7 @@ void Read_Soldier_Frequent(cPacket &packet, Join_Client_State &client, int objec
         ULONG controls, analog;
         packet.Get_Bits(controls, ControlClass::NUM_BOOLEAN_CONTINUOUS);
         packet.Get_Bits(analog, 32);
-        Check(controls == 0, "Mounted soldier exported infantry weapons");
+        client.FireControls[object] = controls;
         return;
     }
     client.SeatedSoldiers.erase(object);
@@ -1110,8 +1123,8 @@ void Read_Soldier_Frequent(cPacket &packet, Join_Client_State &client, int objec
 
 void Read_Vehicle_Frequent(cPacket &packet, Join_Client_State &client, int object)
 {
-    Check(Field<int>(packet) == 0, "Vehicle weapons unexpectedly active");
     Join_Client_State::VehicleFrame frame{};
+    frame.Rounds = Field<int>(packet);
     frame.Engine = Field<bool>(packet);
     frame.Position = Read_Join_Position(packet, client.MapCRC);
     const auto scaled = [&](unsigned precision, float range) {
@@ -1133,11 +1146,12 @@ void Read_Vehicle_Frequent(cPacket &packet, Join_Client_State &client, int objec
     const float pitch_rate = scaled(12, 20);
     Check(std::abs(roll_rate) < 0.01f && std::abs(pitch_rate) < 0.01f, "Unexpected vehicle pitch or roll");
     frame.YawRate = scaled(12, 20);
-    Check(!Field<bool>(packet) && !Field<bool>(packet), "Unexpected vehicle gunner override or host bone");
+    frame.DriverIsGunner = Field<bool>(packet);
+    Check(!Field<bool>(packet), "Unexpected vehicle host bone");
     Read_Join_Position(packet, client.MapCRC);
     ULONG bits;
     packet.Get_Bits(bits, ControlClass::NUM_BOOLEAN_CONTINUOUS);
-    Check(bits == 0, "Unexpected vehicle weapon controls");
+    frame.Fire = bits;
     packet.Get_Bits(frame.Axes, 32);
     client.VehicleFrames[object] = frame;
 }
@@ -1640,6 +1654,7 @@ void Check_Vehicle_Transport(const HeadlessCollision &collision, const HeadlessJ
     const int vehicle = FirstJoinClient.VehicleDriver.begin()->first;
     Check(FirstJoinClient.VehicleVitals.at(vehicle).Health == 128 && FirstJoinClient.VehicleVitals.at(vehicle).Shield == 51,
         "Placed vehicle lost its saved defense state");
+    Check(FirstJoinClient.VehicleFrames.at(vehicle).Rounds == 0, "An unarmed vehicle reported ammunition");
     constexpr ULONG action = 1u << ControlClass::BOOLEAN_ACTION;
     const auto send_control = [&](cConnection &client, int soldier, bool create, ULONG buttons,
                                   bool throttle = false, ULONG turn = 128, bool reverse = false,
@@ -2546,6 +2561,105 @@ void Check_Vehicle_Combat(const HeadlessCollision &collision, HeadlessJoinData d
         "The late joiner received an obsolete vehicle or soldier state");
 }
 
+void Check_Vehicle_Weapons(const HeadlessCollision &collision, const HeadlessJoinData &data)
+{
+    FirstJoinClient = {};
+    SecondJoinClient = {};
+    LateJoinClient = {};
+    const auto &weapon = data.VehicleWeapons.at(310);
+    Check(weapon.ClipRounds == 2 && weapon.ReserveRounds == 4 && weapon.PrimaryFire && weapon.SecondaryFire &&
+        weapon.SecondaryFire->Bullet->Explosion == 643, "Vehicle weapon loadout did not use the original presets");
+    const std::vector<HeadlessMap> maps{{"C&C_Test.mix", collision, data}};
+    HeadlessJoinOptions options;
+    options.Owner = u"FixtureHost";
+    options.Title = u"Join fixture";
+    options.Motd = u"Ready";
+    options.Password = u"testpass";
+    options.Address = htonl(INADDR_LOOPBACK);
+    options.TimeLimit = 23;
+    cConnection server;
+    Check(server.Init_As_Server(0, 16, true, INADDR_LOOPBACK), "Could not bind the vehicle weapon test server");
+    server.Set_Bandwidth_Budget_Out(TestBandwidth);
+    JoinPort = server.Get_Local_Port();
+    JoinKey = data.VersionKey;
+    HeadlessPlayerSession session(maps.front().Collision, server);
+    HeadlessJoin join(server, session, maps, options);
+    server.Install_Application_Acceptance_Handler([&](cPacket &packet) { return join.Accept(packet); });
+    server.Install_Conn_Handler([&](int id) { join.Connected(id); });
+    int received = 0;
+    server.Install_Server_Packet_Handler([&](cPacket &packet, int id) {
+        join.Receive(packet, id);
+        ++received;
+    });
+    cConnection driver_client, target_client, gunner_client;
+    const auto pump = [&](const auto &ready) {
+        Pump_Clients({&driver_client, &target_client, &gunner_client}, [&] {
+            server.Service_Read();
+            server.Service_Send(true);
+            return ready();
+        });
+    };
+    const auto advance = [&] {
+        for (int step = 0; step < 10; ++step) {
+            session.Advance(100ms);
+            join.Update_Combat();
+        }
+    };
+    Connect_Join_Client(driver_client, u"First", u"testpass", JoinKey, Receive_First_Join);
+    Connect_Join_Client(target_client, u"Second", u"testpass", JoinKey, Receive_Second_Join);
+    pump([&] { return FirstJoinClient.OptionsTime && SecondJoinClient.OptionsTime; });
+    Send_Bio(driver_client, u"First", PLAYERTYPE_NOD, 1, "C&C_Test.mix");
+    Send_Bio(target_client, u"Second", PLAYERTYPE_GDI, 1, "C&C_Test.mix");
+    pump([&] { return FirstJoinClient.GameDataTime && SecondJoinClient.GameDataTime; });
+    const int driver = FirstJoinClient.Soldiers.at(1);
+    const int target = FirstJoinClient.Soldiers.at(2);
+    const int vehicle = FirstJoinClient.VehicleDriver.begin()->first;
+    const auto controls = [&](cConnection &client, int soldier, bool create, ULONG buttons, ULONG triggers) {
+        const int peer = client.Get_Local_Id();
+        const int before = received;
+        cPacket packet;
+        Write_Movement(packet, FirstControlObject + (peer - 1) * 100000, create ? peer : 0,
+            soldier, {2.9f, 0, 1.3f}, 21.0f, 8, buttons, triggers, false);
+        client.Send_Packet_To_Individual(packet, SERVER_RHOST_ID, create ? SEND_RELIABLE : SEND_UNRELIABLE);
+        pump([&] { return received > before; });
+        advance();
+    };
+    constexpr ULONG action = 1u << ControlClass::BOOLEAN_ACTION;
+    constexpr ULONG toggle_gunner = 1u << ControlClass::BOOLEAN_VEHICLE_TOGGLE_GUNNER;
+    const auto state = [&](int rounds, int health, bool override = false) {
+        const auto synced = [&](const Join_Client_State &client) {
+            const auto &frame = client.VehicleFrames.at(vehicle);
+            return frame.Rounds == rounds && frame.DriverIsGunner == override && frame.Fire == 0 &&
+                client.Vitals.at(target).Health == std::round(health * 2047.0 / 2000.0);
+        };
+        return synced(FirstJoinClient) && synced(SecondJoinClient);
+    };
+    advance();
+    controls(driver_client, driver, true, action, 0);
+    pump([&] { return SecondJoinClient.VehicleDriver.at(vehicle) == driver && state(6, 100); });
+    controls(driver_client, driver, false, 0, 1);
+    pump([&] { return state(5, 90); });
+
+    LateJoinClient.JoiningActiveCombat = true;
+    Connect_Join_Client(gunner_client, u"Late", u"testpass", JoinKey, Receive_Late_Join);
+    pump([&] { return LateJoinClient.OptionsTime.has_value(); });
+    Send_Bio(gunner_client, u"Late", PLAYERTYPE_NOD, 1, "C&C_Test.mix");
+    pump([&] { return LateJoinClient.GameDataTime && LateJoinClient.VehicleFrames.count(vehicle); });
+    Check(LateJoinClient.VehicleFrames.at(vehicle).Rounds == 5, "Late join did not receive remaining vehicle ammo");
+    const int gunner = LateJoinClient.Soldiers.at(3);
+    controls(gunner_client, gunner, true, action, 0);
+    pump([&] { return SecondJoinClient.VehiclePassenger.at(vehicle) == gunner; });
+    controls(driver_client, driver, false, 0, 1);
+    Check(state(5, 90), "Driver fired while the gunner controlled the weapon");
+    controls(gunner_client, gunner, false, 0, 1);
+    pump([&] { return state(4, 80); });
+    controls(driver_client, driver, false, toggle_gunner, 1);
+    pump([&] { return state(3, 70, true); });
+    controls(driver_client, driver, false, 0, 2);
+    pump([&] { return state(2, 38, true) && !SecondJoinClient.ExplosionOwners.empty(); });
+    Check(SecondJoinClient.ExplosionOwners == std::vector<int>{driver}, "Vehicle shell did not credit the active gunner");
+}
+
 void Check_Map_Rotation(const HeadlessCollision &collision, const HeadlessCollision &next_collision, bool loop)
 {
     FirstJoinClient = {};
@@ -3111,6 +3225,12 @@ int main(int argc, char **argv)
         const auto vehicle_combat_collision = HeadlessCollision::Load(std::move(vehicle_combat_level),
             [&](const std::string &name) { return vehicles_archive.Find(name); }, vehicles_archive.Find("vehicles.dep"));
         Check_Vehicle_Combat(vehicle_combat_collision, repair_join_data);
+        Write_Archive(data / "vehicle-weapons.dbs", {{"OBJECTS.DDB", Definitions(false, true)}});
+        const MixArchive vehicle_weapons_archive(data / "vehicle-weapons.dbs");
+        const auto vehicle_weapons_data = Load_Headless_Join_Data(838, charge_armor, core.Find("strings.tdb").value(),
+            vehicle_weapons_archive.Find("objects.ddb").value(), std::nullopt,
+            [](const std::string &) { return std::nullopt; });
+        Check_Vehicle_Weapons(vehicle_combat_collision, vehicle_weapons_data);
         Check_Proximity_Combat(vehicle_combat_collision, proximity_join_data);
         const auto repair_mine_data = Load_Headless_Join_Data(838, repair_armor, core.Find("strings.tdb").value(),
             repair_archive.Find("objects.ddb").value(), std::nullopt, [](const std::string &) { return std::nullopt; },

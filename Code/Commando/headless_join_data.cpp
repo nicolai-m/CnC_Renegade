@@ -362,7 +362,8 @@ std::array<std::string_view, 2> Soldier_Preset_Names(HeadlessSpawnCharacter char
 }
 
 void Load_Presets(const GameDataFile &source, std::map<int, std::string> &physics, std::array<Record, 2> &soldiers,
-    EquipmentDefinitions &equipment, const std::array<std::string_view, 2> &soldier_names)
+    std::map<int, Record> &vehicles, EquipmentDefinitions &equipment,
+    const std::array<std::string_view, 2> &soldier_names)
 {
     BoundedChunkReader reader(source);
     reader.In_Chunk(CHUNKID_SAVELOAD_DEFMGR, [&] {
@@ -390,13 +391,16 @@ void Load_Presets(const GameDataFile &source, std::map<int, std::string> &physic
                     return;
                 }
                 if (factory != CHUNKID_GAME_OBJECT_DEF_SOLDIER && factory != HumanPhysicsFactory &&
-                    factory != CHUNKID_GAME_OBJECT_DEF_C4 && factory != PHYSICS_CHUNKID_PROJECTILEDEF) {
+                    factory != CHUNKID_GAME_OBJECT_DEF_C4 && factory != PHYSICS_CHUNKID_PROJECTILEDEF &&
+                    factory != CHUNKID_GAME_OBJECT_DEF_VEHICLE) {
                     return;
                 }
                 Record record;
                 reader.In_Chunk(FactoryData, [&] { Read_Record(reader, record, FactoryData); });
                 if (factory == HumanPhysicsFactory) {
                     physics[record.Soldier.DefinitionId] = std::move(record.Soldier.Model);
+                } else if (factory == CHUNKID_GAME_OBJECT_DEF_VEHICLE) {
+                    vehicles[record.Soldier.DefinitionId] = std::move(record);
                 } else if (factory == PHYSICS_CHUNKID_PROJECTILEDEF) {
                     equipment.ProjectileGravity[record.Soldier.DefinitionId] = record.GravityScale;
                 } else if (factory == CHUNKID_GAME_OBJECT_DEF_C4) {
@@ -416,7 +420,7 @@ void Load_Presets(const GameDataFile &source, std::map<int, std::string> &physic
     });
 }
 
-enum class FireStyle { Bullet, C4, RepairBeam };
+enum class FireStyle { Bullet, C4, RepairBeam, Vehicle };
 
 std::optional<HeadlessFireMode> Get_Fire_Mode(const EquipmentDefinitions &equipment, const HeadlessArmorTable &armor,
     int id, float charge_seconds, FireStyle style)
@@ -483,18 +487,48 @@ std::optional<HeadlessFireMode> Get_Fire_Mode(const EquipmentDefinitions &equipm
     // Repair ammunition uses the instant bullet path with a signed damage value.
     const bool valid_damage = style == FireStyle::RepairBeam ? ammo.Beam && ammo.Damage < 0 && ammo.Speed >= 400 :
         ammo.Damage > 0;
+    const auto explosion = equipment.Explosions.find(ammo.Explosion);
+    const bool valid_explosion = ammo.Explosion == 0 || (style == FireStyle::Vehicle &&
+        explosion != equipment.Explosions.end() && std::isfinite(explosion->second.Radius) &&
+        explosion->second.Radius >= 0 && std::isfinite(explosion->second.Damage) && explosion->second.Damage >= 0 &&
+        !armor.empty() && explosion->second.Warhead < armor.front().Warheads.size());
     if (ammo.Warhead >= 0 && std::isfinite(ammo.Damage) && valid_damage &&
         std::isfinite(ammo.Range) && ammo.Range > 0 && ammo.Range <= 1000 &&
         std::isfinite(ammo.Speed) && ammo.Speed > 0 &&
         std::isfinite(ammo.Spread) && ammo.Spread >= 0 && ammo.Spread <= 1 &&
-        ammo.Gravity == 0 && ammo.SprayCount <= 1 && ammo.SoftPierceLimit <= 1 && !ammo.Tracking && !ammo.Explosion) {
+        ammo.Gravity == 0 && ammo.SprayCount <= 1 && ammo.SoftPierceLimit <= 1 && !ammo.Tracking && valid_explosion) {
         mode.Bullet = HeadlessBulletDefinition{ammo.Damage, static_cast<unsigned>(ammo.Warhead),
-            ammo.Range, ammo.Speed, ammo.Spread};
+            ammo.Range, ammo.Speed, ammo.Spread, ammo.Explosion};
     }
     if (style == FireStyle::RepairBeam && !mode.Bullet) {
         return std::nullopt;
     }
     return mode;
+}
+
+std::optional<HeadlessSpawnWeapon> Load_Vehicle_Weapon(const Record &vehicle, const EquipmentDefinitions &equipment,
+    const HeadlessArmorTable &armor)
+{
+    const auto found = equipment.Weapons.find(vehicle.WeaponIds[0]);
+    if (found == equipment.Weapons.end() || found->second.ClipSize == 0) {
+        return std::nullopt;
+    }
+    const auto &[id, def] = *found;
+    const int clip_size = std::max(-1, def.ClipSize);
+    const int clip = vehicle.WeaponRounds < 0 || clip_size < 0 ? clip_size : std::min(clip_size, vehicle.WeaponRounds);
+    int reserve = -1;
+    if (vehicle.WeaponRounds >= 0 && clip_size > 0) {
+        reserve = std::min(std::max(-1, def.MaxInventoryRounds), vehicle.WeaponRounds - clip);
+    }
+    const auto primary_ammo = equipment.Ammo.find(def.PrimaryAmmo);
+    const float charge = primary_ammo == equipment.Ammo.end() ? 0 : primary_ammo->second.ChargeSeconds;
+    const auto mode = [&](int ammo) -> std::optional<HeadlessFireMode> {
+        auto fire = Get_Fire_Mode(equipment, armor, ammo, charge, FireStyle::Vehicle);
+        return fire && fire->Bullet ? std::move(fire) : std::nullopt;
+    };
+    return HeadlessSpawnWeapon{id, def.KeyNumber, clip_size, clip, reserve,
+        std::isfinite(def.ReloadSeconds) ? std::max(0.0f, def.ReloadSeconds) : 0.0f,
+        mode(def.PrimaryAmmo), mode(def.SecondaryAmmo)};
 }
 
 void Load_Starting_Weapons(const Record &record, const EquipmentDefinitions &equipment, const HeadlessArmorTable &armor,
@@ -659,10 +693,11 @@ HeadlessJoinData Load_Headless_Join_Data(uint32 client_build, const HeadlessArmo
     std::array<Record, 2> soldiers;
     const auto soldier_names = Soldier_Preset_Names(character);
     std::map<int, std::string> physics;
+    std::map<int, Record> vehicles;
     EquipmentDefinitions equipment;
-    Load_Presets(definitions, physics, soldiers, equipment, soldier_names);
+    Load_Presets(definitions, physics, soldiers, vehicles, equipment, soldier_names);
     if (map_definitions) {
-        Load_Presets(*map_definitions, physics, soldiers, equipment, soldier_names);
+        Load_Presets(*map_definitions, physics, soldiers, vehicles, equipment, soldier_names);
     }
     for (std::size_t team = 0; team < soldiers.size(); ++team) {
         const auto &record = soldiers[team];
@@ -677,6 +712,11 @@ HeadlessJoinData Load_Headless_Join_Data(uint32 client_build, const HeadlessArmo
         result.Soldiers[team].Skin = Headless_Armor_Index(armor, record.SkinSaveId);
         result.Soldiers[team].ShieldType = Headless_Armor_Index(armor, record.ShieldSaveId);
         Load_Starting_Weapons(record, equipment, armor, result.Soldiers[team]);
+    }
+    for (const auto &[id, record] : vehicles) {
+        if (auto weapon = Load_Vehicle_Weapon(record, equipment, armor)) {
+            result.VehicleWeapons.emplace(id, std::move(*weapon));
+        }
     }
     result.Explosions = std::move(equipment.Explosions);
     return result;

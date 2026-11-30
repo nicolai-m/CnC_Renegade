@@ -55,6 +55,11 @@ private:
     enum class WeaponState { Switching, Ready, Charging, Firing, Reloading };
     enum class VehicleExit { Requested, Forced, Destroyed };
 
+    struct WeaponCycle {
+        WeaponState State;
+        float Remaining = 0;
+    };
+
     struct Peer {
         int SoldierObject;
         Vector2 Forward;
@@ -69,8 +74,7 @@ private:
         ULONG FireControls = 0;
         bool ReloadRequested = false;
         bool DetonateRemoteCharges = false;
-        WeaponState WeaponAction = WeaponState::Switching;
-        float WeaponTimeRemaining = WeaponSwitchSeconds;
+        WeaponCycle WeaponAction{WeaponState::Switching, WeaponSwitchSeconds};
         float Health = 0;
         float Shield = 0;
         float HealthMax = 0;
@@ -98,6 +102,8 @@ private:
         Vector3 Direction;
         float Speed;
         float RemainingTravel;
+        std::optional<std::size_t> FiringVehicle;
+        int Explosion = 0;
     };
 
     struct SoldierIntersection {
@@ -150,6 +156,10 @@ private:
         unsigned ShieldType;
         bool DefenseChanged = false;
         bool PublishAircraftLanding = false;
+        std::optional<HeadlessSpawnWeapon> Weapon;
+        WeaponCycle WeaponAction{WeaponState::Ready};
+        bool DriverIsGunner = false;
+        unsigned ShotsFired = 0;
     };
 
     struct VehicleExplosion {
@@ -168,7 +178,16 @@ private:
     static void Clear_Soldier(Peer &peer);
     static void Select_Weapon(Peer &peer, ULONG controls);
     void Advance_Weapon(int player_id, Peer &peer, float seconds, ULONG fire_controls, bool reload);
-    void Fire_Bullet(int player_id, const Peer &peer, const HeadlessBulletDefinition &definition);
+    template<class Fire>
+    static void Advance_Weapon(HeadlessSpawnWeapon &weapon, WeaponCycle &cycle, float seconds,
+        ULONG fire_controls, bool reload, Fire fire);
+    int Vehicle_Gunner(std::size_t index) const;
+    static ULONG Vehicle_Triggers(const VehicleState &vehicle, const Peer *gunner);
+    void Advance_Vehicle_Weapon(std::size_t index, HeadlessSimulation::Clock::duration elapsed);
+    void Fire_Vehicle_Bullet(std::size_t index, const Peer &gunner, const HeadlessBulletDefinition &definition,
+        bool primary);
+    void Fire_Bullet(const Peer &peer, int team, const Vector3 &start, Vector3 direction,
+        const HeadlessBulletDefinition &definition, std::optional<std::size_t> vehicle = std::nullopt);
     bool Trace_Bullet(const Bullet &bullet, const Vector3 &end);
     std::optional<SoldierIntersection> Cast_Soldiers(const LineSegClass &ray, int ignore_object, float limit) const;
     std::optional<VehicleIntersection> Cast_Vehicles(const LineSegClass &ray, float limit,
@@ -214,6 +233,7 @@ private:
     std::map<int, Peer> Peers;
     const HeadlessArmorTable *Armor = nullptr;
     const std::map<int, HeadlessExplosionDefinition> *Explosions = nullptr;
+    const std::map<int, HeadlessSpawnWeapon> *VehicleWeapons = nullptr;
     bool FriendlyFire = false;
     bool CanRepairBuildings = true;
     cEncoderTypeEntry VitalsEncoder;

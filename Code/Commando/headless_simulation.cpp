@@ -145,7 +145,8 @@ void HeadlessSimulation::Set_Vehicle_Seat(std::size_t index, std::size_t seat, i
     auto &vehicle = Vehicles[index];
     const bool seated = player_id != 0;
     auto &soldier = Soldiers.at(seated ? player_id : vehicle.State.Seats[seat]);
-    soldier.State.Position = position;
+    soldier.State.Position = seated ?
+        vehicle.State.Transform * Collision.get().Vehicle_Weapon_Mount(index).Seats[seat] : position;
     soldier.State.Velocity.Set(0, 0, 0);
     soldier.State.Grounded = !seated && grounded_exit;
     soldier.MoveInput.Set(0, 0);
@@ -506,9 +507,11 @@ void HeadlessSimulation::Tick()
         if (Vehicles[index].Active) {
             auto &vehicle = Vehicles[index];
             Tick_Vehicle(index, vehicle);
-            for (int occupant : vehicle.State.Seats) {
+            const auto &offsets = Collision.get().Vehicle_Weapon_Mount(index).Seats;
+            for (std::size_t seat = 0; seat < vehicle.State.Seats.size(); ++seat) {
+                const int occupant = vehicle.State.Seats[seat];
                 if (occupant != 0) {
-                    Soldiers.at(occupant).State.Position = vehicle.State.Transform.Get_Translation();
+                    Soldiers.at(occupant).State.Position = vehicle.State.Transform * offsets[seat];
                 }
             }
         }

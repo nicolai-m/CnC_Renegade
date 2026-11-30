@@ -198,6 +198,15 @@ movement to the map bounds. Releasing the controls brings the aircraft to a
 hover. Use the action key to disembark after landing. An aircraft whose pilot
 disconnects descends with its engine off.
 
+Mobile vehicles load their weapons and starting ammunition from the original
+presets. The driver fires when seat two is empty and can reclaim the weapon
+using the original gunner toggle. Otherwise, the occupant of seat two fires.
+The server tracks ammunition and reloads and resolves straight, single-projectile
+rounds against map geometry, vehicles and soldiers, including explosive impacts.
+Clients receive the active gunner's aim, trigger state and the vehicle's remaining
+ammunition. Guided rounds, multi-projectile modes and the original turret
+traverse limits and animation still need to be ported.
+
 Infantry weapons and nearby C4 explosions damage placed ground vehicles and
 VTOL aircraft according to the vehicle's saved armor. Repair guns restore
 the hull first and then the shield, even when `CanRepairBuildings=no`. At
@@ -205,8 +214,8 @@ zero hull health the server ejects the occupants near the wreck, sends the
 original explosion, and removes the vehicle and its collision box.
 
 Driving and flight use simplified motion models. Suspension, aircraft pitch
-and roll, impact damage and pushing, vehicle weapons, and AI
-turret behavior still need to be ported.
+and roll, impact damage and pushing, and AI turret behavior still need to be
+ported.
 
 `TimeLimitMinutes` starts counting down when the server starts the loaded map.
 Clients receive the remaining round time when joining and after loading the
@@ -261,6 +270,11 @@ The vehicle combat case checks hull and shield damage, repair order and limits,
 occupant ejection, explosion damage, and removal for late joiners. It also
 checks C4 attachment and detonation on a moving vehicle and silent removal
 when the host is destroyed.
+The vehicle weapons fixture checks driver and gunner control, the driver
+override, ammunition across reloads and late joins, direct hits and explosive
+secondary hits. Two original EA 1.038 clients also received the same damage
+updates when the Nod Buggy and GDI Humvee fired in the open and the GDI Orca
+fired its secondary machine gun while hovering on `C&C_Walls_Flying.mix`.
 
 On Linux arm64 and with the Linux amd64 build running under QEMU, graphical EA
 1.038 Windows clients loaded `C&C_Field.mix`, spawned and displayed another
