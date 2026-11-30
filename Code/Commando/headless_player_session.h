@@ -21,7 +21,7 @@ public:
     struct CombatHit {
         int VictimPeer;
         int VictimTeam;
-        int ShooterSoldier; // A network ID, which cannot be reused by a new connection.
+        int ShooterSoldier; // Network ID of the soldier or autonomous weapon.
         double DamagePoints;
         float DeathPoints;
         bool Fatal;
@@ -176,6 +176,20 @@ private:
         bool Changed = false;
     };
 
+    struct DefenseTarget {
+        int ObjectId;
+        int PeerId = 0;
+        std::optional<std::size_t> Vehicle;
+    };
+
+    struct StationaryDefenseState {
+        std::optional<DefenseTarget> Target;
+        float ScanRemaining = 0;
+        float AttackRemaining = 0;
+        float IdleRemaining = 10;
+        bool Firing = false;
+    };
+
     struct VehicleState {
         int ObjectId;
         int PlayerType;
@@ -191,6 +205,7 @@ private:
         unsigned ShotsFired = 0;
         HeadlessCollision::VehicleWeaponMount::Angles Aim;
         Vector3 Target{0, 0, 0};
+        std::optional<StationaryDefenseState> Defense;
     };
 
     struct VehicleExplosion {
@@ -215,9 +230,12 @@ private:
     int Vehicle_Gunner(std::size_t index) const;
     static ULONG Vehicle_Triggers(const VehicleState &vehicle, const Peer *gunner);
     void Advance_Vehicle_Weapon(std::size_t index, HeadlessSimulation::Clock::duration elapsed);
-    void Fire_Vehicle_Bullet(std::size_t index, const Peer &gunner, const HeadlessBulletDefinition &definition,
+    void Advance_Stationary_Defense(std::size_t index, float seconds);
+    std::optional<DefenseTarget> Find_Defense_Target(std::size_t index) const;
+    std::optional<Vector3> Defense_Bullseye(const DefenseTarget &target, int team) const;
+    void Fire_Vehicle_Bullet(std::size_t index, int shooter, const Vector3 &aim, const HeadlessBulletDefinition &definition,
         bool primary);
-    void Fire_Bullet(const Peer &peer, int team, const Vector3 &start, Vector3 direction,
+    void Fire_Bullet(int shooter, int team, const Vector3 &aim, const Vector3 &start, Vector3 direction,
         const HeadlessBulletDefinition &definition, std::optional<std::size_t> vehicle = std::nullopt);
     HomingFlight Acquire_Homing_Target(const Bullet &bullet, const HeadlessHomingDefinition &definition,
         const Vector3 &target) const;

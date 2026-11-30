@@ -246,7 +246,7 @@ std::string Collision_Data(uint32 last_vertex = 2, bool with_vehicle = false, bo
             parts(W3D_CHUNK_HLOD_AGGREGATE_ARRAY, with_vehicle ? 6 : 4, aggregates)) + vehicle_geometry;
 }
 
-enum class VehicleFixture { None, Ground, Traffic, Flight };
+enum class VehicleFixture { None, Ground, Traffic, Flight, Defense };
 
 std::string Dynamic_Data(float spawn_y = 2, bool with_buildings = false, float gdi_spawn_x = 6,
     VehicleFixture vehicle_fixture = VehicleFixture::None, bool weapon_angles = false)
@@ -273,14 +273,16 @@ std::string Dynamic_Data(float spawn_y = 2, bool with_buildings = false, float g
         building(300, 42, {5, 1, 2}, 0);
     std::string vehicles;
     std::string physics;
-    const auto place_vehicle = [&](uint32 pointer, sint32 preset, float x) {
+    const bool defense = vehicle_fixture == VehicleFixture::Defense;
+    const auto place_vehicle = [&](uint32 pointer, sint32 preset, float x, bool scripted = false) {
         const auto saved_weapon = weapon_angles ?
             Chunk(923991633, Micro(5, 0.05f) + Micro(6, -0.08f), false) +
                 Chunk(418001842, Micro(1, std::array<float, 3>{0, 2, 1}), false) : "";
         vehicles += Chunk(CHUNKID_GAME_OBJECT_VEHICLE, Chunk(0x00100101,
             Chunk(910991407, Micro(2, preset), false) +
-            Chunk(207011214, Micro(1, sint32{PLAYERTYPE_NEUTRAL}), false) +
+            Chunk(207011214, Micro(1, sint32{defense ? PLAYERTYPE_NOD : PLAYERTYPE_NEUTRAL}), false) +
             Chunk(910991146, Micro(10, pointer), false) +
+            (scripted ? Chunk(627001123, Micro(2, uint32{73}), false) : "") +
             Chunk(914991020, Micro(3, 125.0f) + Micro(4, 125.0f) + Micro(5, sint32{17}) +
                 Micro(6, 50.0f) + Micro(7, 50.0f) + Micro(8, sint32{23}) +
                 Micro(13, 0.5f) + Micro(14, 15.0f), false) + saved_weapon));
@@ -290,7 +292,10 @@ std::string Dynamic_Data(float spawn_y = 2, bool with_buildings = false, float g
                 Chunk(0x10000, Chunk(0x00555040, Micro(1, "TEST_CAR") + Micro(2, transform), false))));
         physics += Chunk(0x890101, Chunk(preset == 311 ? 0x2010f : 0x2010a, physical));
     };
-    if (vehicle_fixture != VehicleFixture::None) {
+    if (defense) {
+        place_vehicle(0x10203040, 312, 0.5f, true);
+        place_vehicle(0x10203140, 312, -4.25f); // Same preset without the script attached.
+    } else if (vehicle_fixture != VehicleFixture::None) {
         place_vehicle(0x10203040, vehicle_fixture == VehicleFixture::Flight ? 311 : 310, -7.02f);
     }
     if (vehicle_fixture == VehicleFixture::Traffic) {
@@ -300,7 +305,9 @@ std::string Dynamic_Data(float spawn_y = 2, bool with_buildings = false, float g
     const auto dynamic = physics.empty() ? "" :
         Chunk(CHUNKID_WWPHYS_BEGIN + 0x50, Chunk(0x7001, Chunk(0x890100, physics)));
     const auto objects = Chunk(916991654, Chunk(916991653, buildings + vehicles));
-    return Chunk(1011991649, Chunk(CHUNKID_COMBAT, objects + spawners) + dynamic);
+    const auto scripts = defense ? Chunk(916991659, Chunk(131001134, Chunk(131001135,
+        Micro(1, "M00_Base_Defense") + Micro(2, "1,20.00,1") + Micro(3, uint32{73}), false))) : "";
+    return Chunk(1011991649, Chunk(CHUNKID_COMBAT, objects + spawners + scripts) + dynamic);
 }
 
 void Check_Box_Sweeps(const HeadlessCollision &collision)
@@ -507,13 +514,14 @@ std::string Definitions(bool with_repair_weapon = false, VehicleArmament vehicle
         const auto limits = vehicle_armament == VehicleArmament::Turret ?
             Micro(1, 0.25f) + Micro(2, -0.2f) + Micro(3, 0.15f) + Micro(4, 0.5f) +
                 Micro(5, -0.3f) + Micro(6, 0.4f) : "";
-        const auto armament = vehicle_armament != VehicleArmament::None && preset == 310 ?
+        const auto armament = vehicle_armament != VehicleArmament::None && (preset == 310 || preset == 312) ?
             Chunk(418001830, limits + Micro(11, sint32{602}) + Micro(12, sint32{burst ? 16 : 6}), false) : "";
+        const auto sight = type == 4 ? Micro(9, 15.0f) + Micro(10, 6.2831855f) : "";
         return Chunk(CHUNKID_GAME_OBJECT_DEF_VEHICLE, Chunk(0x00100101,
             Chunk(0x100, Micro(1, preset), false) +
             armament +
-            Chunk(909991657, Micro(20, sint32{651}), false) +
-            Chunk(930991657, Micro(1, type) + Micro(32, sint32{2}), false) +
+            Chunk(909991657, Micro(20, sint32{651}) + sight, false) +
+            Chunk(930991657, Micro(1, type) + Micro(27, uint8{type == 4}) + Micro(32, sint32{type == 4 ? 0 : 2}), false) +
             Chunk(0x11051106, Micro(1, sint32{8}) + Micro(2, entry_zone), false) +
             Chunk(0x11051106, Micro(1, sint32{9}) + Micro(4, exit_transform), false)));
     };
@@ -532,6 +540,7 @@ std::string Definitions(bool with_repair_weapon = false, VehicleArmament vehicle
     };
     return Chunk(CHUNKID_SAVELOAD_DEFMGR, Chunk(0x101,
         definition(100, PLAYERTYPE_NOD) + definition(200, PLAYERTYPE_GDI) + vehicle(310, 0) + vehicle(311, 3) +
+        (vehicle_armament == VehicleArmament::Standard ? vehicle(312, 4) : "") +
         building(300, "plant") + building(301, "base") + terminal +
         soldier(400, "CnC_Nod_Minigunner_0", 500) + soldier(401, "CnC_GDI_MiniGunner_0", 501) +
         soldier(402, "CnC_Nod_Engineer_0", 500, 624) + soldier(403, "CnC_GDI_Engineer_0", 501, 624) +
@@ -929,6 +938,7 @@ struct Join_Client_State {
         bool DriverIsGunner;
         ULONG Fire;
     };
+    std::set<int> StationaryVehicles;
     std::map<int, VehicleFrame> VehicleFrames;
     std::set<int> SeatedSoldiers;
     struct Charge {
@@ -1173,27 +1183,32 @@ void Read_Vehicle_Frequent(cPacket &packet, Join_Client_State &client, int objec
 {
     Join_Client_State::VehicleFrame frame{};
     frame.Rounds = Field<int>(packet);
-    frame.Engine = Field<bool>(packet);
-    frame.Position = Read_Join_Position(packet, client.MapCRC);
-    const auto scaled = [&](unsigned precision, float range) {
-        ULONG bits;
-        packet.Get_Bits(bits, precision);
-        return range * (2.0f * bits / ((1u << precision) - 1) - 1.0f);
-    };
-    const float qx = scaled(12, 1);
-    const float qy = scaled(12, 1);
-    const float qz = scaled(12, 1);
-    const float qw = scaled(12, 1);
-    Check(std::abs(qx) < 0.001f && std::abs(qy) < 0.001f &&
-        std::abs(qz * qz + qw * qw - 1) < 0.002f, "Unexpected vehicle orientation");
-    frame.Yaw = 2.0f * std::atan2(qz, qw);
-    for (int axis = 0; axis < 3; ++axis) {
-        frame.Velocity[axis] = scaled(15, 90);
+    if (client.StationaryVehicles.count(object)) {
+        frame.Position = client.VehicleFrames.at(object).Position;
+        frame.Yaw = client.VehicleFrames.at(object).Yaw;
+    } else {
+        frame.Engine = Field<bool>(packet);
+        frame.Position = Read_Join_Position(packet, client.MapCRC);
+        const auto scaled = [&](unsigned precision, float range) {
+            ULONG bits;
+            packet.Get_Bits(bits, precision);
+            return range * (2.0f * bits / ((1u << precision) - 1) - 1.0f);
+        };
+        const float qx = scaled(12, 1);
+        const float qy = scaled(12, 1);
+        const float qz = scaled(12, 1);
+        const float qw = scaled(12, 1);
+        Check(std::abs(qx) < 0.001f && std::abs(qy) < 0.001f &&
+            std::abs(qz * qz + qw * qw - 1) < 0.002f, "Unexpected vehicle orientation");
+        frame.Yaw = 2.0f * std::atan2(qz, qw);
+        for (int axis = 0; axis < 3; ++axis) {
+            frame.Velocity[axis] = scaled(15, 90);
+        }
+        const float roll_rate = scaled(12, 20);
+        const float pitch_rate = scaled(12, 20);
+        Check(std::abs(roll_rate) < 0.01f && std::abs(pitch_rate) < 0.01f, "Unexpected vehicle pitch or roll");
+        frame.YawRate = scaled(12, 20);
     }
-    const float roll_rate = scaled(12, 20);
-    const float pitch_rate = scaled(12, 20);
-    Check(std::abs(roll_rate) < 0.01f && std::abs(pitch_rate) < 0.01f, "Unexpected vehicle pitch or roll");
-    frame.YawRate = scaled(12, 20);
     frame.DriverIsGunner = Field<bool>(packet);
     Check(!Field<bool>(packet), "Unexpected vehicle host bone");
     frame.Target = Read_Join_Position(packet, client.MapCRC);
@@ -1226,14 +1241,15 @@ void Read_Vehicle(cPacket &packet, Join_Client_State &client, int object)
         Field<int>(packet) == 0 && Field<int>(packet) == 0, "Incorrect vehicle animation fields");
     const int team = Field<int>(packet);
     Check(!Field<bool>(packet) && !Field<bool>(packet), "Unexpected vehicle HUD or visibility flag");
-    const int driver = Field<int>(packet);
-    const int passenger = Field<int>(packet);
+    const bool stationary = client.StationaryVehicles.count(object) != 0;
+    const int driver = stationary ? -1 : Field<int>(packet);
+    const int passenger = stationary ? -1 : Field<int>(packet);
     const auto known = [&](int occupant) {
         return occupant == -1 || std::any_of(client.Soldiers.begin(), client.Soldiers.end(), [=](const auto &soldier) {
             return soldier.second == occupant;
         });
     };
-    Check((driver == -1 && passenger == -1 ? team == PLAYERTYPE_NEUTRAL :
+    Check((driver == -1 && passenger == -1 && !stationary ? team == PLAYERTYPE_NEUTRAL :
         (team == PLAYERTYPE_NOD || team == PLAYERTYPE_GDI)) &&
         (driver == -1 || driver != passenger) && known(driver) && known(passenger),
         "Vehicle seats must be unique and refer to introduced soldiers");
@@ -1354,6 +1370,7 @@ void Receive_Join_Packet(cPacket &packet, Join_Client_State &client)
         client.VehicleTeam.erase(object);
         client.VehicleVitals.erase(object);
         client.VehicleFrames.erase(object);
+        client.StationaryVehicles.erase(object);
         client.SeatedSoldiers.erase(object);
         const auto still_seated = [=](const auto &vehicle) { return vehicle.second == object; };
         Check(std::none_of(client.VehicleDriver.begin(), client.VehicleDriver.end(), still_seated) &&
@@ -1479,12 +1496,17 @@ void Receive_Join_Packet(cPacket &packet, Join_Client_State &client)
         break;
     case 1000: { // GameObj with factory data and all update tiers.
         const int preset = Field<int>(packet);
-        if (preset == 310 || preset == 311) {
+        if (preset == 310 || preset == 311 || preset == 312) {
             Check(!deleting && !client.VehicleDriver.count(object), "Invalid vehicle creation");
             const auto position = Read_Join_Position(packet, client.MapCRC);
             const float yaw = Field<float>(packet);
             Check(Field<int>(packet) == -99999 && Field<int>(packet) == 0,
                 "Vehicle creation must carry facing, server ownership and the lock owner");
+            if (preset == 312) {
+                client.StationaryVehicles.insert(object);
+                client.VehicleFrames[object].Position = position;
+                client.VehicleFrames[object].Yaw = yaw;
+            }
             Read_Vehicle(packet, client, object);
             const auto &state = client.VehicleFrames.at(object);
             Check(state.Position == position && std::abs(state.Yaw - yaw) < 0.002f,
@@ -2654,6 +2676,93 @@ void Check_Vehicle_Weapon_Mount(const HeadlessCollision &collision)
         "The weapon mount exceeded the lower angle limits");
 }
 
+void Check_Stationary_Defense(const HeadlessCollision &collision, const HeadlessJoinData &data)
+{
+    const auto &vehicles = collision.Level().Vehicles();
+    const auto &script = vehicles[0].DefenseScript;
+    Check(vehicles.size() == 2 && !vehicles[0].UsesVehiclePhysics && script &&
+        script->MinimumRange == 1 && script->MaximumRange == 20 && script->AttackSeconds == 1 &&
+        vehicles[0].SightRange == 15 && vehicles[0].SightDownMuzzle && !vehicles[1].DefenseScript,
+        "Stationary defense lost the saved script or sight settings");
+
+    FirstJoinClient = {};
+    SecondJoinClient = {};
+    const std::vector<HeadlessMap> maps{{"C&C_Test.mix", collision, data}};
+    HeadlessJoinOptions options;
+    options.Owner = u"FixtureHost";
+    options.Title = u"Join fixture";
+    options.Motd = u"Ready";
+    options.Password = u"testpass";
+    options.Address = htonl(INADDR_LOOPBACK);
+    options.TimeLimit = 23;
+    options.FriendlyFire = true;
+    cConnection server;
+    Check(server.Init_As_Server(0, 16, true, INADDR_LOOPBACK), "Could not bind the stationary defense test server");
+    server.Set_Bandwidth_Budget_Out(TestBandwidth);
+    JoinPort = server.Get_Local_Port();
+    JoinKey = data.VersionKey;
+    HeadlessPlayerSession session(maps.front().Collision, server);
+    HeadlessJoin join(server, session, maps, options);
+    server.Install_Application_Acceptance_Handler([&](cPacket &packet) { return join.Accept(packet); });
+    server.Install_Conn_Handler([&](int id) { join.Connected(id); });
+    int received = 0;
+    server.Install_Server_Packet_Handler([&](cPacket &packet, int id) {
+        join.Receive(packet, id);
+        ++received;
+    });
+    cConnection ally, enemy;
+    const auto pump = [&](const auto &ready) {
+        Pump_Clients({&ally, &enemy}, [&] {
+            server.Service_Read();
+            server.Service_Send(true);
+            return ready();
+        });
+    };
+    const auto advance = [&](int steps) {
+        for (int step = 0; step < steps; ++step) {
+            session.Advance(100ms);
+        }
+    };
+    Connect_Join_Client(ally, u"First", u"testpass", JoinKey, Receive_First_Join);
+    Connect_Join_Client(enemy, u"Second", u"testpass", JoinKey, Receive_Second_Join);
+    pump([&] { return FirstJoinClient.OptionsTime && SecondJoinClient.OptionsTime; });
+    Send_Bio(ally, u"First", PLAYERTYPE_NOD, 1, "C&C_Test.mix");
+    Send_Bio(enemy, u"Second", PLAYERTYPE_GDI, 1, "C&C_Test.mix");
+    pump([&] { return FirstJoinClient.GameDataTime && SecondJoinClient.GameDataTime; });
+    const int ally_object = FirstJoinClient.Soldiers.at(1);
+    const int enemy_object = FirstJoinClient.Soldiers.at(2);
+    const int turret = std::find_if(FirstJoinClient.VehicleFrames.begin(), FirstJoinClient.VehicleFrames.end(),
+        [](const auto &entry) { return entry.second.Position.X > 0; })->first;
+    const auto starting = FirstJoinClient.VehicleFrames.at(turret).Rounds;
+    Check(starting == 6, "The active turret did not load its preset weapon");
+    advance(12);
+    Check(session.Take_Combat_Hits().empty(), "The turret fired on an ally or through cover");
+
+    const int before = received;
+    cPacket packet;
+    Write_Movement(packet, FirstControlObject + 100000, 2, enemy_object, {0, 8.0f, 1.3f});
+    enemy.Send_Packet_To_Individual(packet, SERVER_RHOST_ID, SEND_RELIABLE);
+    pump([&] { return received > before; });
+    advance(11);
+    const auto hits = session.Take_Combat_Hits();
+    Check(!hits.empty(), "The turret failed to hit the enemy after they cleared cover");
+    Check(std::all_of(hits.begin(), hits.end(), [&](const auto &hit) {
+        return hit.ShooterSoldier == turret;
+    }), "The autonomous weapon did not credit the turret object");
+    pump([&] {
+        const auto changed = [&](const Join_Client_State &client) {
+            const auto &frame = client.VehicleFrames.at(turret);
+            return frame.Rounds < starting && frame.Target.X > 4 &&
+                client.Vitals.at(enemy_object).Health < 102 && client.Vitals.at(ally_object).Health == 102;
+        };
+        return changed(FirstJoinClient) && changed(SecondJoinClient);
+    });
+    join.Disconnected(2);
+    advance(13);
+    pump([&] { return FirstJoinClient.VehicleFrames.at(turret).Fire == 0; });
+    Check(session.Take_Combat_Hits().empty(), "The turret continued to attack a disconnected target");
+}
+
 void Check_Vehicle_Weapons(const HeadlessCollision &collision, const HeadlessJoinData &data, VehicleArmament armament)
 {
     FirstJoinClient = {};
@@ -3540,6 +3649,17 @@ int main(int argc, char **argv)
         const auto turret_join_data = Load_Headless_Join_Data(838, charge_armor, core.Find("strings.tdb").value(),
             turret_archive.Find("objects.ddb").value(), std::nullopt, [](const std::string &) { return std::nullopt; });
         Check_Vehicle_Weapons(turret_collision, turret_join_data, VehicleArmament::Turret);
+        Write_Archive(data / "stationary-defense.mix", {{"OBJECTS.DDB", Definitions(false, VehicleArmament::Standard)},
+            {"DEFENSE.LDD", Dynamic_Data(2.65f, false, 5.6f, VehicleFixture::Defense)},
+            {"COLLIDERS.W3D", Collision_Data(2, true, true)}});
+        const MixArchive defense_archive(data / "stationary-defense.mix");
+        auto defense_level = HeadlessLevel::Load(vehicles_archive.Find("vehicles.lsd").value(),
+            defense_archive.Find("defense.ldd").value(), defense_archive.Find("objects.ddb").value(), std::nullopt);
+        const auto defense_collision = HeadlessCollision::Load(std::move(defense_level),
+            [&](const std::string &name) { return defense_archive.Find(name); }, vehicles_archive.Find("vehicles.dep"));
+        const auto defense_join_data = Load_Headless_Join_Data(838, charge_armor, core.Find("strings.tdb").value(),
+            defense_archive.Find("objects.ddb").value(), std::nullopt, [](const std::string &) { return std::nullopt; });
+        Check_Stationary_Defense(defense_collision, defense_join_data);
         Check_Proximity_Combat(vehicle_combat_collision, proximity_join_data);
         const auto repair_mine_data = Load_Headless_Join_Data(838, repair_armor, core.Find("strings.tdb").value(),
             repair_archive.Find("objects.ddb").value(), std::nullopt, [](const std::string &) { return std::nullopt; },

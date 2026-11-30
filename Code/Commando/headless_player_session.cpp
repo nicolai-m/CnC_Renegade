@@ -271,10 +271,13 @@ void HeadlessPlayerSession::Initialize_Map_Objects()
         const auto &mount = Simulation.Map_Collision().Vehicle_Weapon_Mount(Vehicles.size() - 1);
         const auto muzzle = mount.Muzzle_Transform(0, vehicle.Transform, state.Aim).value_or(vehicle.Transform);
         state.Target = vehicle.SavedTarget.value_or(muzzle * Vector3(20, 0, 0));
-        if (vehicle.UsesVehiclePhysics && VehicleWeapons) {
+        if ((vehicle.UsesVehiclePhysics || vehicle.DefenseScript) && VehicleWeapons) {
             const auto weapon = VehicleWeapons->find(vehicle.DefinitionId);
             if (weapon != VehicleWeapons->end()) {
                 state.Weapon = weapon->second;
+                if (vehicle.DefenseScript && state.Weapon->PrimaryFire && state.Weapon->PrimaryFire->Bullet) {
+                    state.Defense.emplace();
+                }
             }
         }
     }
@@ -627,7 +630,7 @@ void HeadlessPlayerSession::Advance_Weapon(int player_id, Peer &peer, float seco
         if (mode.Bullet) {
             const auto &soldier = *Simulation.Find_Soldier(player_id);
             const auto start = soldier.Position + Vector3(0, 0, SoldierEyeHeight);
-            Fire_Bullet(peer, soldier.PlayerType, start, peer.Target - start, *mode.Bullet);
+            Fire_Bullet(peer.SoldierObject, soldier.PlayerType, peer.Target, start, peer.Target - start, *mode.Bullet);
         } else if (mode.Charge) {
             Throw_Charge(player_id, peer, *mode.Charge, weapon.DetonationMode);
         }
@@ -719,6 +722,9 @@ int HeadlessPlayerSession::Vehicle_Gunner(std::size_t index) const
 
 ULONG HeadlessPlayerSession::Vehicle_Triggers(const VehicleState &vehicle, const Peer *gunner)
 {
+    if (vehicle.Defense) {
+        return vehicle.Defense->Firing ? FirePrimary : 0;
+    }
     if (!vehicle.Weapon || !gunner || !gunner->Ready) {
         return 0;
     }
@@ -731,6 +737,15 @@ void HeadlessPlayerSession::Advance_Vehicle_Weapon(std::size_t index, HeadlessSi
 {
     auto &vehicle = Vehicles[index];
     if (vehicle.ObjectId == 0) {
+        return;
+    }
+    if (vehicle.Defense) {
+        const auto seconds = std::chrono::duration<float>(elapsed).count();
+        Advance_Stationary_Defense(index, seconds);
+        Advance_Weapon(*vehicle.Weapon, vehicle.WeaponAction, seconds, Vehicle_Triggers(vehicle, nullptr), false,
+            [&](const HeadlessFireMode &mode, bool primary) {
+                Fire_Vehicle_Bullet(index, vehicle.ObjectId, vehicle.Target, *mode.Bullet, primary);
+            });
         return;
     }
     const auto found = Peers.find(Vehicle_Gunner(index));
@@ -746,18 +761,141 @@ void HeadlessPlayerSession::Advance_Vehicle_Weapon(std::size_t index, HeadlessSi
         return;
     }
     const auto held = gunner ? std::min(elapsed, gunner->InputRemaining) : HeadlessSimulation::Clock::duration{};
-    const auto fire = [&](const HeadlessFireMode &mode, bool primary) {
-        Fire_Vehicle_Bullet(index, *gunner, *mode.Bullet, primary);
-    };
     if (held > HeadlessSimulation::Clock::duration::zero()) {
         Advance_Weapon(*vehicle.Weapon, vehicle.WeaponAction, std::chrono::duration<float>(held).count(),
-            Vehicle_Triggers(vehicle, gunner), std::exchange(gunner->ReloadRequested, false), fire);
+            Vehicle_Triggers(vehicle, gunner), std::exchange(gunner->ReloadRequested, false),
+            [&](const HeadlessFireMode &mode, bool primary) {
+                Fire_Vehicle_Bullet(index, gunner->SoldierObject, gunner->Target, *mode.Bullet, primary);
+            });
     }
     Advance_Weapon(*vehicle.Weapon, vehicle.WeaponAction, std::chrono::duration<float>(elapsed - held).count(),
-        0, false, fire);
+        0, false, [](const HeadlessFireMode &, bool) {});
 }
 
-void HeadlessPlayerSession::Fire_Vehicle_Bullet(std::size_t index, const Peer &gunner,
+std::optional<Vector3> HeadlessPlayerSession::Defense_Bullseye(const DefenseTarget &target, int team) const
+{
+    if (target.Vehicle) {
+        const auto index = *target.Vehicle;
+        const auto &vehicle = Vehicles[index];
+        if (vehicle.ObjectId == target.ObjectId && Player_Types_Are_Enemies(team, vehicle.PlayerType)) {
+            return Simulation.Vehicle_State(index).Transform.Get_Translation();
+        }
+    } else {
+        const auto found = Peers.find(target.PeerId);
+        if (found != Peers.end()) {
+            const auto &peer = found->second;
+            if (peer.Ready && peer.Health > 0 && !peer.Vehicle && peer.SoldierObject == target.ObjectId) {
+                const auto &soldier = *Simulation.Find_Soldier(target.PeerId);
+                if (Player_Types_Are_Enemies(team, soldier.PlayerType)) {
+                    return soldier.Position + Vector3(0, 0, peer.BullseyeHeight);
+                }
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<HeadlessPlayerSession::DefenseTarget> HeadlessPlayerSession::Find_Defense_Target(std::size_t index) const
+{
+    const auto &collision = Simulation.Map_Collision();
+    const auto &def = collision.Level().Vehicles()[index];
+    const auto &vehicle = Vehicles[index];
+    const auto &pose = Simulation.Vehicle_State(index).Transform;
+    const auto &mount = collision.Vehicle_Weapon_Mount(index);
+    const auto look = def.SightDownMuzzle ? mount.Muzzle_Transform(0, pose, vehicle.Aim).value_or(pose) : pose;
+    const auto origin = look.Get_Translation();
+    const auto position = pose.Get_Translation();
+    const auto &script = *def.DefenseScript;
+    const float minimum_distance = script.MinimumRange * script.MinimumRange;
+    const float cos_half_arc = std::cos(std::min(def.SightArc * 0.5f, 3.14159265358979323846f));
+    float nearest = def.SightRange * def.SightRange;
+    std::optional<DefenseTarget> selected;
+    const auto consider = [&](DefenseTarget candidate) {
+        const auto target = Defense_Bullseye(candidate, vehicle.PlayerType);
+        if (!target) {
+            return;
+        }
+        const auto offset = *target - origin;
+        const float distance = offset.Length2();
+        const auto root = candidate.Vehicle ? *target : Simulation.Find_Soldier(candidate.PeerId)->Position;
+        if (distance >= nearest || (root - position).Length2() <= minimum_distance) {
+            return;
+        }
+        Vector3 local;
+        Matrix3D::Inverse_Transform_Vector(look, *target, &local);
+        if (local.X <= cos_half_arc * std::hypot(local.X, local.Y)) {
+            return;
+        }
+        const auto terrain = collision.Cast_Ray(origin, *target, COLLISION_TYPE_PROJECTILE);
+        const float limit = terrain ? terrain->Fraction : 1;
+        const LineSegClass ray(origin, *target);
+        const auto soldier = Cast_Soldiers(ray, vehicle.ObjectId, limit);
+        const auto obstacle = Cast_Vehicles(ray, soldier ? soldier->Fraction : limit, index);
+        if (obstacle ? obstacle->Index != candidate.Vehicle :
+            (soldier ? soldier->PeerId != candidate.PeerId : terrain.has_value())) {
+            return;
+        }
+        nearest = distance;
+        selected = candidate;
+    };
+    for (const auto &[id, peer] : Peers) {
+        consider({peer.SoldierObject, id, {}});
+    }
+    for (std::size_t other = 0; other < Vehicles.size(); ++other) {
+        if (other != index && Vehicles[other].ObjectId != 0) {
+            consider({Vehicles[other].ObjectId, 0, other});
+        }
+    }
+    return selected;
+}
+
+void HeadlessPlayerSession::Advance_Stationary_Defense(std::size_t index, float seconds)
+{
+    auto &vehicle = Vehicles[index];
+    auto &state = *vehicle.Defense;
+    const auto &collision = Simulation.Map_Collision();
+    const auto &definition = collision.Level().Vehicles()[index];
+    const auto &script = *definition.DefenseScript;
+    const auto &pose = Simulation.Vehicle_State(index).Transform;
+    const auto position = pose.Get_Translation();
+    state.AttackRemaining -= seconds;
+    state.ScanRemaining -= seconds;
+    state.IdleRemaining -= seconds;
+    if (state.ScanRemaining <= 0) {
+        // SmartGameObj sees enemies independently of the weapon cycle.
+        state.ScanRemaining = std::uniform_real_distribution<float>(0.5f, 1)(SpreadRandom);
+        if (auto target = Find_Defense_Target(index)) {
+            state.Target = target;
+            state.AttackRemaining = script.AttackSeconds;
+            if (script.AimAtGround) {
+                vehicle.Target = target->Vehicle ? Simulation.Vehicle_State(*target->Vehicle).Transform.Get_Translation() :
+                    Simulation.Find_Soldier(target->PeerId)->Position;
+                vehicle.Target.Z -= 0.5f; // M00_Nod_Turret attacks a saved point just below the enemy.
+            }
+        }
+    }
+    auto bullseye = state.Target && state.AttackRemaining > 0 ?
+        Defense_Bullseye(*state.Target, vehicle.PlayerType) : std::nullopt;
+    if (bullseye && !script.AimAtGround) {
+        vehicle.Target = *bullseye;
+    }
+    if (!bullseye) {
+        state.Target.reset();
+    }
+    if (state.IdleRemaining <= 0) {
+        state.IdleRemaining = 10;
+        if (!state.Target) {
+            const std::array<Vector3, 3> idle{Vector3(-10, -10, 2), Vector3(10, 0, 2), Vector3(10, -10, 2)};
+            vehicle.Target = position + idle[std::uniform_int_distribution<int>(0, 2)(SpreadRandom)];
+        }
+    }
+    const auto aligned = collision.Vehicle_Weapon_Mount(index).Advance_Aim(
+        definition, pose, vehicle.Target, seconds, vehicle.Aim);
+    const auto offset = vehicle.Target - position;
+    state.Firing = state.Target && aligned && std::hypot(offset.X, offset.Y) < script.MaximumRange;
+}
+
+void HeadlessPlayerSession::Fire_Vehicle_Bullet(std::size_t index, int shooter, const Vector3 &aim,
     const HeadlessBulletDefinition &definition, bool primary)
 {
     auto &vehicle = Vehicles[index];
@@ -766,22 +904,22 @@ void HeadlessPlayerSession::Fire_Vehicle_Bullet(std::size_t index, const Peer &g
     const std::size_t muzzle_index = (primary ? 0 : 2) + (vehicle.ShotsFired++ & 1u);
     const auto muzzle = mount.Muzzle_Transform(muzzle_index, pose, vehicle.Aim);
     const auto start = muzzle ? muzzle->Get_Translation() : pose * Vector3(0, 0, 0.8f);
-    const auto direction = muzzle ? muzzle->Get_X_Vector() : gunner.Target - start;
-    Fire_Bullet(gunner, vehicle.PlayerType, start, direction, definition, index);
+    const auto direction = muzzle ? muzzle->Get_X_Vector() : aim - start;
+    Fire_Bullet(shooter, vehicle.PlayerType, aim, start, direction, definition, index);
 }
 
-void HeadlessPlayerSession::Fire_Bullet(const Peer &peer, int team, const Vector3 &start, Vector3 direction,
+void HeadlessPlayerSession::Fire_Bullet(int shooter, int team, const Vector3 &aim, const Vector3 &start, Vector3 direction,
     const HeadlessBulletDefinition &definition, std::optional<std::size_t> vehicle)
 {
     if (direction.Length2() < 0.0001f) {
         return;
     }
     direction.Normalize();
-    Bullet launch{{peer.SoldierObject, team, definition.Damage, definition.Warhead},
+    Bullet launch{{shooter, team, definition.Damage, definition.Warhead},
         start, direction, definition.Speed, definition.Range * 1.2f, vehicle, definition.Explosion, {},
         definition.SoftPierceLimit, {}};
     if (definition.Homing) {
-        launch.Homing = Acquire_Homing_Target(launch, *definition.Homing, peer.Target);
+        launch.Homing = Acquire_Homing_Target(launch, *definition.Homing, aim);
     }
     for (int i = 0; i < definition.ProjectileCount; ++i) {
         auto bullet = launch;
@@ -1025,9 +1163,8 @@ std::optional<HeadlessPlayerSession::VehicleIntersection> HeadlessPlayerSession:
     CastResultStruct hit;
     hit.Fraction = limit;
     std::optional<VehicleIntersection> intersection;
-    const auto &definitions = Simulation.Map_Collision().Level().Vehicles();
     for (std::size_t index = 0; index < Vehicles.size(); ++index) {
-        if (index != ignored_vehicle && Vehicles[index].ObjectId != 0 && definitions[index].UsesVehiclePhysics &&
+        if (index != ignored_vehicle && Vehicles[index].ObjectId != 0 &&
             std::find(pierced_objects.begin(), pierced_objects.end(), Vehicles[index].ObjectId) == pierced_objects.end() &&
             CollisionMath::Collide(ray, Simulation.Vehicle_Bounds(index), &hit)) {
             if (hit.StartBad) {
@@ -1698,7 +1835,7 @@ void HeadlessPlayerSession::Advance(HeadlessSimulation::Clock::duration elapsed)
             if (std::exchange(vehicle.DefenseChanged, false)) {
                 Broadcast_Vehicle(index, NetworkObjectClass::BIT_OCCASIONAL);
             }
-            if (state.Driver() != 0 || state.Falling || (vehicle.Weapon && Vehicle_Gunner(index) != 0)) {
+            if (state.Driver() != 0 || state.Falling || vehicle.Defense || (vehicle.Weapon && Vehicle_Gunner(index) != 0)) {
                 Broadcast_Vehicle(index, NetworkObjectClass::BIT_FREQUENT);
             } else if (std::exchange(vehicle.PublishAircraftLanding, false)) {
                 // Finish the unreliable motion stream as well as reliably publishing the parked pose.

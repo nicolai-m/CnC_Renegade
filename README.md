@@ -191,6 +191,15 @@ replicates the current pose and all seats to clients, including late joins,
 and clears each occupant's seat on exit or disconnect. The vehicle becomes
 neutral when the last occupant leaves.
 
+Map-placed stationary guns with the original `M00_Nod_Turret` or
+`M00_Base_Defense` script automatically engage visible enemy soldiers and
+vehicles. The server reads the saved script settings and the preset's sight
+range and arc. Guns check cover, turn and elevate before firing, and send
+their aim and trigger state in the original vehicle update. The Nod turret
+script aims below the target for splash damage. The base defense script
+tracks the target and honors its configured minimum range. Players can
+damage and destroy both types using their original defense values.
+
 Placed VTOL aircraft use the original forward, strafe, lift, and turn inputs.
 With the default keys, Space climbs and C descends. The server simulates flight
 at 50 Hz, applies the W3D hull to static and dynamic contacts, and limits
@@ -241,8 +250,9 @@ zero hull health the server ejects the occupants near the wreck, sends the
 original explosion, and removes the vehicle and its collision box.
 
 Driving and flight use simplified motion models. Suspension, aircraft pitch
-and roll, impact damage and pushing, and AI turret behavior still need to be
-ported.
+and roll, impact damage and pushing still need to be ported. The Advanced
+Guard Tower and Obelisk use separate building defense scripts that still
+need to be ported.
 
 `TimeLimitMinutes` starts counting down when the server starts the loaded map.
 Clients receive the remaining round time when joining and after loading the

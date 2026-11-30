@@ -200,7 +200,7 @@ Matrix3D HeadlessCollision::VehicleWeaponMount::Joint_Transform(
     return transform;
 }
 
-void HeadlessCollision::VehicleWeaponMount::Advance_Aim(const HeadlessLevel::Vehicle &definition,
+bool HeadlessCollision::VehicleWeaponMount::Advance_Aim(const HeadlessLevel::Vehicle &definition,
     const Matrix3D &pose, const Vector3 &target, float seconds, Angles &angles) const
 {
     constexpr float radians = 3.14159265358979323846f / 180;
@@ -210,14 +210,17 @@ void HeadlessCollision::VehicleWeaponMount::Advance_Aim(const HeadlessLevel::Veh
     const bool turret = Joints[static_cast<std::size_t>(Joint::Turret)].has_value();
     const bool barrel = Joints[static_cast<std::size_t>(Joint::Barrel)].has_value();
     if (!turret && !barrel) {
-        return;
+        return true;
     }
     const auto step = [&](float &angle, float correction, const HeadlessLevel::VehicleWeaponAxis &axis) {
+        bool ready = true;
         if (axis.Rate < fast_rate) {
             const float travel = axis.Rate * seconds;
+            ready = std::abs(correction) <= travel;
             correction = std::clamp(correction, -travel, travel);
         }
         angle = std::clamp(angle + correction, axis.Minimum, axis.Maximum);
+        return ready;
     };
     // VehicleGameObj::Set_Targeting permits up to three corrections for very fast turrets.
     for (int pass = 0; pass < 4; ++pass) {
@@ -236,13 +239,14 @@ void HeadlessCollision::VehicleWeaponMount::Advance_Aim(const HeadlessLevel::Veh
             Matrix3D::Inverse_Transform_Vector(Joint_Transform(Joint::Barrel, pose, angles), target, &local);
             tilt = std::atan2(local.Z, std::hypot(local.X, local.Y));
         }
-        step(angles.Turn, turn, definition.WeaponTurn);
-        step(angles.Tilt, tilt, definition.WeaponTilt);
+        const bool turn_ready = step(angles.Turn, turn, definition.WeaponTurn);
+        const bool tilt_ready = step(angles.Tilt, tilt, definition.WeaponTilt);
         if (definition.WeaponTurn.Rate <= fast_rate ||
             (std::abs(turn) < fast_aim_tolerance && std::abs(tilt) <= fast_aim_tolerance)) {
-            break;
+            return pass != 0 || (turn_ready && tilt_ready);
         }
     }
+    return true;
 }
 
 std::optional<Matrix3D> HeadlessCollision::VehicleWeaponMount::Muzzle_Transform(
@@ -539,7 +543,7 @@ struct HeadlessCollision::Loader {
         return found == Hierarchies.end() ? nullptr : &found->second;
     }
 
-    OBBoxClass Find_Vehicle_Hull(const std::string &name)
+    OBBoxClass Find_Vehicle_Hull(const std::string &name, bool stationary)
     {
         // RigidBodyClass uses the WorldBox from the highest LOD, with a unit-box fallback.
         const OBBoxClass fallback(Vector3(0, 0, 0), Vector3(1, 1, 1));
@@ -570,6 +574,26 @@ struct HeadlessCollision::Loader {
                 OBBoxClass hull;
                 OBBoxClass::Transform(bones->Pose[part.Bone], local, &hull);
                 return hull;
+            }
+        }
+        if (stationary) {
+            std::vector<Collider> colliders;
+            Add_Model(name, Matrix3D(true), colliders);
+            std::optional<AABoxClass> bounds;
+            for (const auto &collider : colliders) {
+                if (!(collider.Shape->Mask & COLLISION_TYPE_PROJECTILE)) {
+                    continue;
+                }
+                auto box = collider.Shape->Bounds;
+                box.Transform(collider.Transform);
+                if (bounds) {
+                    bounds->Add_Box(box);
+                } else {
+                    bounds = box;
+                }
+            }
+            if (bounds) {
+                return OBBoxClass(bounds->Center, bounds->Extent);
             }
         }
         return fallback;
@@ -734,8 +758,7 @@ HeadlessCollision HeadlessCollision::Load(HeadlessLevel level, const FindAsset &
     collision.VehicleWeaponMounts.reserve(vehicles.size());
     for (const auto &vehicle : vehicles) {
         const auto name = Fold_Name(vehicle.Model);
-        collision.VehicleHulls.push_back(vehicle.UsesVehiclePhysics ? loader.Find_Vehicle_Hull(name) :
-            OBBoxClass(Vector3(0, 0, 0), Vector3(1, 1, 1)));
+        collision.VehicleHulls.push_back(loader.Find_Vehicle_Hull(name, !vehicle.UsesVehiclePhysics));
         collision.VehicleWeaponMounts.push_back(loader.Find_Weapon_Mount(name, vehicle.Seats));
     }
     return collision;

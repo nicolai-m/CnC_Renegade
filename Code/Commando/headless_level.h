@@ -56,6 +56,13 @@ public:
         float Maximum = 10000;
     };
 
+    struct StationaryDefense {
+        float MinimumRange = 0;
+        float MaximumRange = 300;
+        float AttackSeconds = 10;
+        bool AimAtGround = false;
+    };
+
     struct Vehicle {
         int DefinitionId = 0;
         int PlayerType = 0;
@@ -81,6 +88,10 @@ public:
         float SavedTurretTurn = 0;
         float SavedBarrelTilt = 0;
         std::optional<Vector3> SavedTarget;
+        float SightRange = 0;
+        float SightArc = 0;
+        bool SightDownMuzzle = false;
+        std::optional<StationaryDefense> DefenseScript;
     };
 
     struct StaticObject {

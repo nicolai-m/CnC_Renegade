@@ -51,7 +51,7 @@ public:
         std::vector<Vector3> Seats;
         float BarrelOffset = 0;
 
-        void Advance_Aim(const HeadlessLevel::Vehicle &definition, const Matrix3D &pose, const Vector3 &target,
+        bool Advance_Aim(const HeadlessLevel::Vehicle &definition, const Matrix3D &pose, const Vector3 &target,
             float seconds, Angles &angles) const;
         std::optional<Matrix3D> Muzzle_Transform(std::size_t index, const Matrix3D &pose, const Angles &angles) const;
 

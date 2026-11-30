@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -39,9 +40,13 @@ constexpr uint32 DefenseVariables = 914991020;
 constexpr uint32 AggregateDefinitionVariables = 8281442;
 constexpr uint32 GameObjectVariables = 910991407;
 constexpr uint32 PhysicalObjectVariables = 910991146;
-constexpr uint32 PhysicalDefinitionVariables = 909991657;
+constexpr uint32 PhysicalOrSmartDefinitionVariables = 909991657; // Both original classes use this ID.
 constexpr uint32 ArmedDefinitionVariables = 418001830;
 constexpr uint32 ArmedObjectVariables = 418001842;
+constexpr uint32 ScriptableObjectVariables = 627001123;
+constexpr uint32 ScriptManager = 916991659;
+constexpr uint32 ScriptEntry = 131001134;
+constexpr uint32 ScriptHeader = 131001135;
 constexpr uint32 VehicleDefinitionVariables = 930991657;
 constexpr uint32 VehicleObjectVariables = 923991633;
 constexpr uint32 TransitionVariables = 0x11051106;
@@ -118,6 +123,9 @@ struct VehicleDefinition {
     std::vector<Vector3> Exits;
     HeadlessLevel::VehicleWeaponAxis WeaponTurn;
     HeadlessLevel::VehicleWeaponAxis WeaponTilt;
+    float SightRange = 0;
+    float SightArc = 0;
+    bool SightDownMuzzle = false;
 };
 
 struct MapDefinitions {
@@ -131,7 +139,8 @@ void Read_Vehicle_Definition(LevelReader &reader, int &definition_id, VehicleDef
 {
     reader.Require(depth < 24, "Vehicle definition chunks are nested too deeply");
     reader.Each_Chunk([&](uint32 part) {
-        if (part == DefinitionVariables || part == VehicleDefinitionVariables || part == PhysicalDefinitionVariables) {
+        if (part == DefinitionVariables || part == VehicleDefinitionVariables ||
+            part == PhysicalOrSmartDefinitionVariables) {
             reader.Each_Micro([&](uint32 field) {
                 if (part == DefinitionVariables && field == 1) {
                     definition_id = reader.Value<sint32>();
@@ -139,8 +148,14 @@ void Read_Vehicle_Definition(LevelReader &reader, int &definition_id, VehicleDef
                     vehicle.Kind = reader.Value<sint32>();
                 } else if (part == VehicleDefinitionVariables && field == 32) {
                     vehicle.Seats = reader.Value<sint32>();
-                } else if (part == PhysicalDefinitionVariables && field == 20) {
+                } else if (part == VehicleDefinitionVariables && field == 27) {
+                    vehicle.SightDownMuzzle = reader.Value<uint8>() != 0;
+                } else if (part == PhysicalOrSmartDefinitionVariables && field == 20) {
                     vehicle.KilledExplosion = reader.Value<sint32>();
+                } else if (part == PhysicalOrSmartDefinitionVariables && field == 9) {
+                    vehicle.SightRange = reader.Value<float>();
+                } else if (part == PhysicalOrSmartDefinitionVariables && field == 10) {
+                    vehicle.SightArc = reader.Value<float>();
                 }
             });
         } else if (part == ArmedDefinitionVariables) {
@@ -395,7 +410,55 @@ void Read_Physics_Parts(LevelReader &reader, HeadlessLevel::StaticObject &object
 struct SavedVehicle {
     HeadlessLevel::Vehicle State;
     uint32 PhysicsPointer = 0;
+    std::vector<uint32> Observers;
 };
+
+void Read_Defense_Scripts(LevelReader &reader, std::map<uint32, HeadlessLevel::StationaryDefense> &scripts)
+{
+    reader.Each_Chunk([&](uint32 entry) {
+        if (entry != ScriptEntry) {
+            return;
+        }
+        reader.Each_Chunk([&](uint32 header) {
+            if (header != ScriptHeader) {
+                return;
+            }
+            uint32 observer = 0;
+            std::string name, parameters;
+            reader.Each_Micro([&](uint32 field) {
+                switch (field) {
+                case 1: name = reader.Read_String(); break;
+                case 2: parameters = reader.Read_String(); break;
+                case 3: observer = reader.Value<uint32>(); break;
+                }
+            });
+            HeadlessLevel::StationaryDefense defense;
+            if (name == "M00_Nod_Turret") {
+                defense.AimAtGround = true;
+                defense.AttackSeconds = 2;
+            } else if (name == "M00_Base_Defense") {
+                // ScriptImpClass reads integer parameters using atoi, including presets saved with a decimal suffix.
+                const auto read_parameter = [&](std::size_t &start, float fallback) {
+                    const auto end = parameters.find(',', start);
+                    const auto field = parameters.substr(start, end - start);
+                    start = end == std::string::npos ? parameters.size() : end + 1;
+                    char *stop;
+                    const auto number = std::strtol(field.c_str(), &stop, 10);
+                    return stop == field.c_str() ? fallback : static_cast<float>(std::max(0L, number));
+                };
+                std::size_t start = 0;
+                defense.MinimumRange = read_parameter(start, defense.MinimumRange);
+                defense.MaximumRange = read_parameter(start, defense.MaximumRange);
+                defense.AttackSeconds = read_parameter(start, defense.AttackSeconds);
+            } else {
+                return;
+            }
+            if (observer != 0) {
+                scripts.emplace(observer, defense);
+            }
+        });
+    });
+}
 
 void Read_Vehicle_Parts(LevelReader &reader, SavedVehicle &vehicle, int depth = 0)
 {
@@ -408,6 +471,7 @@ void Read_Vehicle_Parts(LevelReader &reader, SavedVehicle &vehicle, int depth = 
         case DefenseVariables:
         case ArmedObjectVariables:
         case VehicleObjectVariables:
+        case ScriptableObjectVariables:
             reader.Each_Micro([&](uint32 field) {
                 if (part == GameObjectVariables && field == 2) {
                     vehicle.State.DefinitionId = reader.Value<sint32>();
@@ -415,6 +479,8 @@ void Read_Vehicle_Parts(LevelReader &reader, SavedVehicle &vehicle, int depth = 
                     vehicle.State.PlayerType = reader.Value<sint32>();
                 } else if (part == PhysicalObjectVariables && field == 10) {
                     vehicle.PhysicsPointer = reader.Value<uint32>();
+                } else if (part == ScriptableObjectVariables && field == 2) {
+                    vehicle.Observers.push_back(reader.Value<uint32>());
                 } else if (part == ArmedObjectVariables && field == 1) {
                     const auto target = reader.Value<IOVector3Struct>();
                     reader.Require(Is_Finite(target), "Invalid saved vehicle target");
@@ -592,6 +658,7 @@ void HeadlessLevel::Load_Dynamic(const GameDataFile &data, const GameDataFile &d
     LevelReader reader(data);
     reader.In_Chunk(LevelData, [&] {
         std::vector<SavedVehicle> vehicles;
+        std::map<uint32, StationaryDefense> defense_scripts;
         reader.In_Chunk(CHUNKID_COMBAT, [&] {
             reader.Each_Chunk([&](uint32 part) {
                 if (part == CombatSpawners) {
@@ -600,6 +667,8 @@ void HeadlessLevel::Load_Dynamic(const GameDataFile &data, const GameDataFile &d
                             LevelSpawners.push_back(Read_Spawner(reader, map.Spawners));
                         }
                     });
+                } else if (part == ScriptManager) {
+                    Read_Defense_Scripts(reader, defense_scripts);
                 } else if (part == GameObjectManager) {
                     reader.In_Chunk(GameObjects, [&] {
                         reader.Each_Chunk([&](uint32 factory) {
@@ -691,6 +760,19 @@ void HeadlessLevel::Load_Dynamic(const GameDataFile &data, const GameDataFile &d
             if (vehicle.UsesVehiclePhysics) {
                 vehicle.Entrances = definition->second.Entrances;
                 vehicle.Exits = definition->second.Exits;
+            } else {
+                vehicle.SightRange = definition->second.SightRange;
+                vehicle.SightArc = definition->second.SightArc;
+                vehicle.SightDownMuzzle = definition->second.SightDownMuzzle;
+                reader.Require(std::isfinite(vehicle.SightRange) && vehicle.SightRange >= 0 &&
+                    std::isfinite(vehicle.SightArc) && vehicle.SightArc >= 0, "Invalid turret sight data");
+                for (const auto observer : saved.Observers) {
+                    const auto defense = defense_scripts.find(observer);
+                    if (defense != defense_scripts.end()) {
+                        vehicle.DefenseScript = defense->second;
+                        break;
+                    }
+                }
             }
             LevelVehicles.push_back(std::move(vehicle));
         }
