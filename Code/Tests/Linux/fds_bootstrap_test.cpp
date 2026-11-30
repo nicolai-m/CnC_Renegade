@@ -264,7 +264,7 @@ std::string Dynamic_Data(float spawn_y = 2, bool with_buildings = false, float g
         place_vehicle(0x10203040, 310, -7.02f);
     }
     if (with_traffic) {
-        place_vehicle(0x10203140, 310, -4.95f);
+        place_vehicle(0x10203140, 310, -5.0f);
         place_vehicle(0x10203240, 311, -8.85f);
     }
     const auto dynamic = physics.empty() ? "" :
@@ -1683,12 +1683,23 @@ void Check_Vehicle_Contacts(const HeadlessCollision &collision)
     simulation.Set_Soldier_Solid(2, false);
     advance(70);
     const auto at_car = first.Transform.Get_Translation();
-    Check(at_car.X > -6.18f && at_car.X < -5.99f && std::abs(first.Velocity.X) < 0.01f,
+    Check(at_car.X > -6.21f && at_car.X < -6.06f && std::abs(first.Velocity.X) < 0.01f,
         "A non-solid soldier blocked traffic or the first car crossed the second hull");
+
+    simulation.Set_Drive_Input(0, Vector2(-1, 0));
+    advance(18);
+    simulation.Set_Drive_Input(0, Vector2(0, 0));
+    advance(18);
+    const float first_start = first.Transform.Get_Translation().X;
+    const float second_start = second.Transform.Get_Translation().X;
     simulation.Set_Vehicle_Driver(1, 3, second.Transform.Get_Translation());
+    simulation.Set_Drive_Input(0, Vector2(1, 0));
     simulation.Set_Drive_Input(1, Vector2(-1, 0));
-    advance(25);
-    Check(second.Transform.Get_Translation().X - first.Transform.Get_Translation().X > 1.10f,
+    advance(45);
+    const float first_end = first.Transform.Get_Translation().X;
+    const float second_end = second.Transform.Get_Translation().X;
+    Check(first_end > first_start + 0.2f && second_end < second_start - 0.2f &&
+        second_end - first_end > 1.10f && second_end - first_end < 1.18f,
         "Opposing traffic interpenetrated during the same tick");
 
     simulation.Set_Drive_Input(1, Vector2(0, 0));
