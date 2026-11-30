@@ -80,7 +80,7 @@ HeadlessSimulation::HeadlessSimulation(const HeadlessCollision &collision) : Col
 {
     Vehicles.reserve(collision.Level().Vehicles().size());
     for (const auto &vehicle : collision.Level().Vehicles()) {
-        Vehicles.push_back({{vehicle.Transform}});
+        Vehicles.push_back({{vehicle.Transform}, 0, false, vehicle.Health > 0});
     }
 }
 
@@ -139,14 +139,14 @@ void HeadlessSimulation::Set_Soldier_Solid(int player_id, bool solid)
     }
 }
 
-void HeadlessSimulation::Set_Vehicle_Driver(std::size_t index, int player_id, const Vector3 &position)
+void HeadlessSimulation::Set_Vehicle_Driver(std::size_t index, int player_id, const Vector3 &position, bool grounded_exit)
 {
     auto &vehicle = Vehicles[index];
     const bool seated = player_id != 0;
     auto &soldier = Soldiers.at(seated ? player_id : vehicle.State.Driver);
     soldier.State.Position = position;
     soldier.State.Velocity.Set(0, 0, 0);
-    soldier.State.Grounded = !seated;
+    soldier.State.Grounded = !seated && grounded_exit;
     soldier.MoveInput.Set(0, 0);
     soldier.VerticalSpeed = 0;
     soldier.Seated = seated;
@@ -155,7 +155,7 @@ void HeadlessSimulation::Set_Vehicle_Driver(std::size_t index, int player_id, co
     vehicle.State.Steering = 0;
     vehicle.State.Velocity.Set(0, 0, 0);
     vehicle.State.YawRate = 0;
-    vehicle.State.Falling = !seated && Collision.get().Level().Vehicles()[index].Aircraft;
+    vehicle.State.Falling = vehicle.Active && !seated && Collision.get().Level().Vehicles()[index].Aircraft;
     vehicle.Speed = 0;
 }
 
@@ -173,14 +173,25 @@ OBBoxClass HeadlessSimulation::Vehicle_Box(std::size_t index, const Matrix3D &po
     return world;
 }
 
+OBBoxClass HeadlessSimulation::Vehicle_Bounds(std::size_t index) const
+{
+    return Vehicle_Box(index, Vehicles[index].State.Transform);
+}
+
+void HeadlessSimulation::Deactivate_Vehicle(std::size_t index)
+{
+    Vehicles[index].Active = false;
+    Vehicles[index].State.Falling = false;
+}
+
 CastResultStruct HeadlessSimulation::Sweep_Actors(const OBBoxClass &box, const Vector3 &move,
     std::optional<std::size_t> driver_vehicle) const
 {
     CastResultStruct contact;
     const auto &definitions = Collision.get().Level().Vehicles();
     for (std::size_t index = 0; index < Vehicles.size(); ++index) {
-        if (index != driver_vehicle && definitions[index].UsesVehiclePhysics && definitions[index].Health > 0) {
-            CollisionMath::Collide(box, move, Vehicle_Box(index, Vehicles[index].State.Transform), Still, &contact);
+        if (index != driver_vehicle && definitions[index].UsesVehiclePhysics && Vehicles[index].Active) {
+            CollisionMath::Collide(box, move, Vehicle_Bounds(index), Still, &contact);
             if (contact.StartBad) {
                 return contact;
             }
@@ -233,6 +244,20 @@ std::optional<Vector3> HeadlessSimulation::Find_Vehicle_Exit(std::size_t index) 
         }
     }
     return std::nullopt;
+}
+
+Vector3 HeadlessSimulation::Find_Wreck_Exit(std::size_t index) const
+{
+    const auto origin = Vehicles[index].State.Transform.Get_Translation();
+    const Vector3 offsets[] = {{-0.33f, -0.33f, 0}, {-0.33f, 0.33f, 0},
+        {0.33f, -0.33f, 0}, {0.33f, 0.33f, 0}, {0, 0, 0.5f}};
+    for (const auto &offset : offsets) {
+        const auto feet = origin + offset;
+        if (!Sweep_Solid(Oriented(Soldier_Bounds(feet)), Still, COLLISION_TYPE_PHYSICAL).StartBad) {
+            return feet;
+        }
+    }
+    return origin;
 }
 
 std::optional<Matrix3D> HeadlessSimulation::Find_Vehicle_Ground(std::size_t index, Matrix3D pose, float drop) const
@@ -458,7 +483,9 @@ void HeadlessSimulation::Slide_Soldier(Soldier &soldier, Vector3 move) const
 void HeadlessSimulation::Tick()
 {
     for (std::size_t index = 0; index < Vehicles.size(); ++index) {
-        Tick_Vehicle(index, Vehicles[index]);
+        if (Vehicles[index].Active) {
+            Tick_Vehicle(index, Vehicles[index]);
+        }
     }
     for (auto &entry : Soldiers) {
         auto &actor = entry.second;

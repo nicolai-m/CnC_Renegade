@@ -58,8 +58,14 @@ public:
         bool Tracked = false;
         bool Aircraft = false;
         float Health = 0;
+        float HealthMax = 0;
         float Shield = 0;
+        float ShieldMax = 0;
+        int SkinSaveId = 0;
         int ShieldSaveId = 0;
+        float DamagePoints = 0;
+        float DeathPoints = 0;
+        int KilledExplosion = 0;
         std::string Model;
         Matrix3D Transform{true};
         std::vector<OBBoxClass> Entrances;

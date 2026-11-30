@@ -4,6 +4,7 @@
 
 #include <array>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <string>
 #include <vector>
@@ -106,6 +107,7 @@ struct HeadlessJoinData {
     std::uint32_t StringsCRC = 0;
     HeadlessArmorTable Armor;
     std::array<HeadlessSoldierPreset, 2> Soldiers; // Nod, GDI.
+    std::map<int, HeadlessExplosionDefinition> Explosions;
 };
 
 enum class HeadlessSpawnCharacter { Minigunner, Engineer, Technician };

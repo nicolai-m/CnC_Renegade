@@ -678,5 +678,6 @@ HeadlessJoinData Load_Headless_Join_Data(uint32 client_build, const HeadlessArmo
         result.Soldiers[team].ShieldType = Headless_Armor_Index(armor, record.ShieldSaveId);
         Load_Starting_Weapons(record, equipment, armor, result.Soldiers[team]);
     }
+    result.Explosions = std::move(equipment.Explosions);
     return result;
 }

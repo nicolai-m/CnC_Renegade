@@ -39,7 +39,7 @@ public:
     void Introduce_Map_Objects(int recipient);
     bool Base_Is_Destroyed(int team) const;
     void End_Combat();
-    void Set_Combat_Rules(const HeadlessArmorTable &armor, bool friendly_fire, bool repair_buildings = true);
+    void Set_Combat_Rules(const HeadlessJoinData &data, bool friendly_fire, bool repair_buildings);
     void Set_Player_Loading(int peer_id, bool loading);
     bool Soldier_Is_Dead(int peer_id) const;
     void Remove_Soldier(int peer_id);
@@ -137,12 +137,25 @@ private:
     struct VehicleState {
         int ObjectId;
         int PlayerType;
+        float Health;
+        float Shield;
+        unsigned Skin;
+        unsigned ShieldType;
+        bool DefenseChanged = false;
         bool PublishAircraftLanding = false;
+    };
+
+    struct VehicleExplosion {
+        int Definition;
+        Vector3 Position;
+        int ShooterObject;
+        int Team;
+        int EjectedSoldier;
     };
 
     bool Read_Control(cPacket &packet, int peer_id, Peer &peer);
     bool Use_Vehicle(int peer_id, Peer &peer);
-    bool Release_Driver(Peer &peer, bool require_exit = false);
+    bool Release_Driver(Peer &peer, bool require_exit = false, bool destroyed = false);
     void Broadcast_Vehicle(std::size_t index, BYTE dirty);
     void Send_Vehicle(std::size_t index, int recipient, BYTE dirty);
     static void Clear_Soldier(Peer &peer);
@@ -152,6 +165,7 @@ private:
     bool Trace_Bullet(const Bullet &bullet, const Vector3 &end);
     std::optional<SoldierIntersection> Cast_Soldiers(const LineSegClass &ray, int ignore_object, float limit) const;
     void Apply_Soldier_Damage(int player_id, Peer &peer, const Offense &attack);
+    void Apply_Vehicle_Damage(std::size_t index, const Offense &attack);
     void Apply_Building_Damage(std::size_t index, bool mct, const Offense &attack);
     bool Apply_Charge_Damage(Charge &charge, const Offense &attack);
     double Apply_Physical_Damage(const Offense &attack, bool damage_allowed, unsigned skin, unsigned shield_type,
@@ -162,6 +176,9 @@ private:
     void Move_Charge(Charge &charge, float seconds);
     bool Charge_Triggers(Charge &charge, const Peer &owner, double seconds) const;
     void Detonate_Charge(const Charge &charge);
+    void Apply_Blast(const HeadlessExplosionDefinition &blast, const Vector3 &position, int owner, int team,
+        int attached_peer = 0, int ejected_soldier = 0);
+    void Detonate_Destroyed_Vehicles();
     void Send_Explosion(int definition, const Vector3 &position, int owner);
     void Send_Charge(const Charge &charge, int recipient, BYTE dirty);
     void Write_Charge_Rare(cPacket &packet, const Charge &charge);
@@ -186,6 +203,7 @@ private:
     std::array<cEncoderTypeEntry, 3> PositionEncoders;
     std::map<int, Peer> Peers;
     const HeadlessArmorTable *Armor = nullptr;
+    const std::map<int, HeadlessExplosionDefinition> *Explosions = nullptr;
     bool FriendlyFire = false;
     bool CanRepairBuildings = true;
     cEncoderTypeEntry VitalsEncoder;
@@ -196,6 +214,7 @@ private:
     std::vector<CombatHit> Hits;
     std::vector<BuildingState> Buildings;
     std::vector<VehicleState> Vehicles;
+    std::vector<VehicleExplosion> VehicleExplosions;
     std::set<int> MapViewers;
     cEncoderTypeEntry BuildingRadiusEncoder;
     cEncoderTypeEntry BuildingStateEncoder;

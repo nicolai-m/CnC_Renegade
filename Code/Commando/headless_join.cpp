@@ -85,7 +85,7 @@ HeadlessJoin::HeadlessJoin(cConnection &connection, HeadlessPlayerSession &sessi
       FrameTime(Clock::now()), RoundStart(FrameTime), RoundEnd(FrameTime + std::chrono::minutes(options.TimeLimit)),
       Teams{Session.Allocate_Network_Object(), Session.Allocate_Network_Object()}
 {
-    Session.Set_Combat_Rules(Maps[0].Join.Armor, Options.FriendlyFire, Options.CanRepairBuildings);
+    Session.Set_Combat_Rules(Maps[0].Join, Options.FriendlyFire, Options.CanRepairBuildings);
     Session.Initialize_Map_Objects();
 }
 
@@ -278,7 +278,7 @@ void HeadlessJoin::Restart_Round()
         peer.RespawnAt.reset();
     }
     Session.Reset_Map(Maps[MapIndex].Collision);
-    Session.Set_Combat_Rules(Maps[MapIndex].Join.Armor, Options.FriendlyFire, Options.CanRepairBuildings);
+    Session.Set_Combat_Rules(Maps[MapIndex].Join, Options.FriendlyFire, Options.CanRepairBuildings);
     Session.Initialize_Map_Objects();
     for (auto &[id, peer] : Peers) {
         if (peer.State == LoadState::Ready) {

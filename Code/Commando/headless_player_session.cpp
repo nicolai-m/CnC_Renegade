@@ -74,12 +74,13 @@ HeadlessPlayerSession::HeadlessPlayerSession(const HeadlessCollision &collision,
     Init_Position_Encoders(collision, PositionEncoders);
 }
 
-void HeadlessPlayerSession::Set_Combat_Rules(const HeadlessArmorTable &armor, bool friendly_fire, bool repair_buildings)
+void HeadlessPlayerSession::Set_Combat_Rules(const HeadlessJoinData &data, bool friendly_fire, bool repair_buildings)
 {
-    Armor = &armor;
+    Armor = &data.Armor;
+    Explosions = &data.Explosions;
     FriendlyFire = friendly_fire;
     CanRepairBuildings = repair_buildings;
-    ArmorEncoder.Init(0, std::max<std::size_t>(1, armor.size()), 1);
+    ArmorEncoder.Init(0, std::max<std::size_t>(1, Armor->size()), 1);
 }
 
 void HeadlessPlayerSession::Validate_Map(const HeadlessCollision &collision)
@@ -259,7 +260,9 @@ void HeadlessPlayerSession::Initialize_Map_Objects()
             Headless_Armor_Index(*Armor, def.ShieldSaveId), Building_State(def, def.Health), false};
     }
     for (const auto &vehicle : level.Vehicles()) {
-        Vehicles.push_back({Allocate_Network_Object(), vehicle.PlayerType});
+        Vehicles.push_back({vehicle.Health > 0 ? Allocate_Network_Object() : 0, vehicle.PlayerType,
+            vehicle.Health, vehicle.Shield, Armor ? Headless_Armor_Index(*Armor, vehicle.SkinSaveId) : 0,
+            Armor ? Headless_Armor_Index(*Armor, vehicle.ShieldSaveId) : 0});
     }
 }
 
@@ -283,7 +286,9 @@ void HeadlessPlayerSession::Introduce_Map_Objects(int recipient)
         Send_Charge(charge, recipient, NetworkObjectClass::BIT_CREATION);
     }
     for (std::size_t index = 0; index < Vehicles.size(); ++index) {
-        Send_Vehicle(index, recipient, NetworkObjectClass::BIT_CREATION);
+        if (Vehicles[index].ObjectId != 0) {
+            Send_Vehicle(index, recipient, NetworkObjectClass::BIT_CREATION);
+        }
     }
 }
 
@@ -324,9 +329,12 @@ void HeadlessPlayerSession::Clear_Map_Objects()
     }
     Buildings.clear();
     for (const auto &vehicle : Vehicles) {
-        Send_Map_Object_Deletion(vehicle.ObjectId);
+        if (vehicle.ObjectId != 0) {
+            Send_Map_Object_Deletion(vehicle.ObjectId);
+        }
     }
     Vehicles.clear();
+    VehicleExplosions.clear();
     MapViewers.clear();
 }
 
@@ -495,7 +503,7 @@ bool HeadlessPlayerSession::Use_Vehicle(int peer_id, Peer &peer)
         auto &vehicle = Vehicles[index];
         const auto &definition = definitions[index];
         const auto &state = Simulation.Vehicle_State(index);
-        if (definition.Seats == 0 || state.Driver != 0 || definition.Health == 0 ||
+        if (vehicle.ObjectId == 0 || definition.Seats == 0 || state.Driver != 0 ||
             definition.Entrances.empty() || definition.Exits.empty()) {
             continue;
         }
@@ -532,7 +540,7 @@ bool HeadlessPlayerSession::Use_Vehicle(int peer_id, Peer &peer)
     return false;
 }
 
-bool HeadlessPlayerSession::Release_Driver(Peer &peer, bool require_exit)
+bool HeadlessPlayerSession::Release_Driver(Peer &peer, bool require_exit, bool destroyed)
 {
     if (!peer.Vehicle) {
         return false;
@@ -542,12 +550,17 @@ bool HeadlessPlayerSession::Release_Driver(Peer &peer, bool require_exit)
     if (require_exit && !exit) {
         return false;
     }
-    const auto feet = exit.value_or(peer.VehicleExit);
+    const auto feet = exit ? *exit : destroyed ? Simulation.Find_Wreck_Exit(index) : peer.VehicleExit;
     Vehicles[index].PlayerType = PLAYERTYPE_NEUTRAL;
     peer.Vehicle.reset();
     peer.InputRemaining = {};
     peer.Target = feet + Vector3(peer.Forward.X, peer.Forward.Y, SoldierEyeHeight);
-    Simulation.Set_Vehicle_Driver(index, 0, feet);
+    Simulation.Set_Vehicle_Driver(index, 0, feet, !destroyed || exit.has_value());
+    if (destroyed) {
+        // The client ejects the driver when deleting the vehicle. Publish the resulting soldier pose reliably.
+        peer.DefenseChanged = true;
+        return true;
+    }
     Vehicles[index].PublishAircraftLanding = Simulation.Vehicle_State(index).Falling;
     Broadcast_Vehicle(index, NetworkObjectClass::BIT_RARE);
     return true;
@@ -672,7 +685,20 @@ bool HeadlessPlayerSession::Trace_Bullet(const Bullet &bullet, const Vector3 &en
     const LineSegClass ray(bullet.Position, end);
     const float terrain_fraction = terrain ? terrain->Fraction : 1.0f;
     const auto target = Cast_Soldiers(ray, bullet.Attack.ShooterObject, terrain_fraction);
-    float charge_fraction = target ? target->Fraction : terrain_fraction;
+    CastResultStruct vehicle_hit;
+    vehicle_hit.Fraction = target ? target->Fraction : terrain_fraction;
+    std::optional<std::size_t> vehicle;
+    const auto &definitions = collision.Level().Vehicles();
+    for (std::size_t index = 0; index < Vehicles.size(); ++index) {
+        if (Vehicles[index].ObjectId != 0 && definitions[index].UsesVehiclePhysics &&
+            CollisionMath::Collide(ray, Simulation.Vehicle_Bounds(index), &vehicle_hit)) {
+            vehicle = index;
+            if (vehicle_hit.StartBad) {
+                break;
+            }
+        }
+    }
+    float charge_fraction = vehicle_hit.Fraction;
     auto charge = Charges.end();
     for (auto it = Charges.begin(); it != Charges.end(); ++it) {
         CastResultStruct hit;
@@ -696,6 +722,10 @@ bool HeadlessPlayerSession::Trace_Bullet(const Bullet &bullet, const Vector3 &en
         if (Apply_Charge_Damage(*charge, bullet.Attack)) {
             Charges.erase(charge);
         }
+        return true;
+    }
+    if (vehicle) {
+        Apply_Vehicle_Damage(*vehicle, bullet.Attack);
         return true;
     }
     if (target) {
@@ -801,6 +831,41 @@ double HeadlessPlayerSession::Apply_Physical_Damage(const Offense &attack, bool 
     health -= health_damage;
     // Shield damage contributes its unscaled amount to the score.
     return health_damage + shield_damage;
+}
+
+void HeadlessPlayerSession::Apply_Vehicle_Damage(std::size_t index, const Offense &attack)
+{
+    auto &vehicle = Vehicles[index];
+    if (vehicle.ObjectId == 0) {
+        return;
+    }
+    const auto &def = Simulation.Map_Collision().Level().Vehicles()[index];
+    const float previous_health = vehicle.Health;
+    const float previous_shield = vehicle.Shield;
+    const auto points = Apply_Physical_Damage(attack, FriendlyFire || vehicle.PlayerType != attack.Team,
+        vehicle.Skin, vehicle.ShieldType, def.HealthMax, def.ShieldMax, vehicle.Health, vehicle.Shield);
+    if (vehicle.Health == previous_health && vehicle.Shield == previous_shield) {
+        return;
+    }
+    const bool destroyed = vehicle.Health == 0;
+    Hits.push_back({0, vehicle.PlayerType, attack.ShooterObject, points * def.DamagePoints, def.DeathPoints, destroyed});
+    if (!destroyed) {
+        vehicle.DefenseChanged = true;
+        return;
+    }
+
+    const auto &state = Simulation.Vehicle_State(index);
+    const auto driver = Peers.find(state.Driver);
+    const int ejected = driver == Peers.end() ? 0 : driver->second.SoldierObject;
+    if (def.KilledExplosion > 0) {
+        VehicleExplosions.push_back({def.KilledExplosion, state.Transform.Get_Translation(), attack.ShooterObject,
+            attack.Team, ejected});
+    }
+    Simulation.Deactivate_Vehicle(index);
+    if (driver != Peers.end()) {
+        Release_Driver(driver->second, false, true);
+    }
+    Send_Map_Object_Deletion(std::exchange(vehicle.ObjectId, 0));
 }
 
 void HeadlessPlayerSession::Apply_Soldier_Damage(int player_id, Peer &peer, const Offense &attack)
@@ -1047,37 +1112,66 @@ void HeadlessPlayerSession::Send_Explosion(int definition, const Vector3 &positi
 void HeadlessPlayerSession::Detonate_Charge(const Charge &charge)
 {
     const auto &blast = charge.Definition.Explosion;
-    const auto &collision = Simulation.Map_Collision();
     Send_Explosion(blast.Id, charge.Position, charge.OwnerObject);
-    for (auto &[id, peer] : Peers) {
-        if (!peer.Ready || peer.Health <= 0) {
-            continue;
-        }
-        const auto &soldier = *Simulation.Find_Soldier(id);
-        if (soldier.PlayerType == charge.Team && id != charge.OwnerPeer && !FriendlyFire) {
-            continue;
-        }
-        const auto bullseye = soldier.Position + Vector3(0, 0, peer.BullseyeHeight);
-        const float distance = (bullseye - charge.Position).Length();
-        if (blast.Radius <= 0 || (distance > blast.Radius && id != charge.AttachedPeer)) {
-            continue;
-        }
-        float scale = 1.0f;
-        if (id != charge.AttachedPeer) {
-            if (blast.Scaled) {
-                scale = 1.0f - distance / blast.Radius;
-            }
-            const auto cover = collision.Cast_Ray(bullseye, charge.Position, COLLISION_TYPE_PROJECTILE);
-            if (cover && cover->Fraction < 1.0f - 0.00001f) {
-                scale *= 0.25f;
-            }
-        }
-        Apply_Soldier_Damage(id, peer, {charge.OwnerObject, charge.Team, blast.Damage * scale, blast.Warhead});
-    }
+    Apply_Blast(blast, charge.Position, charge.OwnerObject, charge.Team, charge.AttachedPeer);
     if (charge.Building) {
         Apply_Building_Damage(*charge.Building, charge.StuckMCT,
             {charge.OwnerObject, charge.Team, blast.Damage, blast.Warhead});
     }
+}
+
+void HeadlessPlayerSession::Apply_Blast(const HeadlessExplosionDefinition &blast, const Vector3 &position, int owner,
+    int team, int attached_peer, int ejected_soldier)
+{
+    if (blast.Radius <= 0 || !std::isfinite(blast.Radius) || !std::isfinite(blast.Damage)) {
+        return;
+    }
+    const auto &collision = Simulation.Map_Collision();
+    const auto damage_at = [&](const Vector3 &bullseye) {
+        const float distance = (bullseye - position).Length();
+        if (distance > blast.Radius) {
+            return 0.0f;
+        }
+        float damage = blast.Scaled ? blast.Damage * (1.0f - distance / blast.Radius) : blast.Damage;
+        const auto cover = collision.Cast_Ray(bullseye, position, COLLISION_TYPE_PROJECTILE);
+        if (cover && cover->Fraction < 1.0f - 0.00001f) {
+            damage *= 0.25f;
+        }
+        return damage;
+    };
+    for (auto &[id, peer] : Peers) {
+        if (!peer.Ready || peer.Health <= 0 || peer.Vehicle || peer.SoldierObject == ejected_soldier) {
+            continue;
+        }
+        const auto &soldier = *Simulation.Find_Soldier(id);
+        const auto bullseye = soldier.Position + Vector3(0, 0, peer.BullseyeHeight);
+        const float damage = id == attached_peer ? blast.Damage : damage_at(bullseye);
+        if (damage != 0) {
+            Apply_Soldier_Damage(id, peer, {owner, team, damage, blast.Warhead});
+        }
+    }
+    for (std::size_t index = 0; index < Vehicles.size(); ++index) {
+        if (Vehicles[index].ObjectId == 0) {
+            continue;
+        }
+        const float damage = damage_at(Simulation.Vehicle_State(index).Transform.Get_Translation());
+        if (damage != 0) {
+            Apply_Vehicle_Damage(index, {owner, team, damage, blast.Warhead});
+        }
+    }
+}
+
+void HeadlessPlayerSession::Detonate_Destroyed_Vehicles()
+{
+    // A blast can destroy more vehicles. Process those explosions without recursive damage calls.
+    for (std::size_t index = 0; index < VehicleExplosions.size(); ++index) {
+        const auto event = VehicleExplosions[index];
+        Send_Explosion(event.Definition, event.Position, event.ShooterObject);
+        if (const auto blast = Explosions->find(event.Definition); blast != Explosions->end()) {
+            Apply_Blast(blast->second, event.Position, event.ShooterObject, event.Team, 0, event.EjectedSoldier);
+        }
+    }
+    VehicleExplosions.clear();
 }
 
 void HeadlessPlayerSession::Send_Charge(const Charge &charge, int recipient, BYTE dirty)
@@ -1205,16 +1299,24 @@ void HeadlessPlayerSession::Advance(HeadlessSimulation::Clock::duration elapsed)
             }
         }
     }
+    Detonate_Destroyed_Vehicles();
     Simulation.Advance(elapsed);
     Publish_Buildings();
     PublishElapsed += std::min(elapsed, std::chrono::duration_cast<Duration>(PublishInterval));
     if (PublishElapsed >= PublishInterval) {
         PublishElapsed -= PublishInterval;
         for (std::size_t index = 0; index < Vehicles.size(); ++index) {
+            auto &vehicle = Vehicles[index];
+            if (vehicle.ObjectId == 0) {
+                continue;
+            }
             const auto &state = Simulation.Vehicle_State(index);
+            if (std::exchange(vehicle.DefenseChanged, false)) {
+                Broadcast_Vehicle(index, NetworkObjectClass::BIT_OCCASIONAL);
+            }
             if (state.Driver != 0 || state.Falling) {
                 Broadcast_Vehicle(index, NetworkObjectClass::BIT_FREQUENT);
-            } else if (std::exchange(Vehicles[index].PublishAircraftLanding, false)) {
+            } else if (std::exchange(vehicle.PublishAircraftLanding, false)) {
                 // Finish the unreliable motion stream as well as reliably publishing the parked pose.
                 Broadcast_Vehicle(index, NetworkObjectClass::BIT_FREQUENT);
                 Broadcast_Vehicle(index, NetworkObjectClass::BIT_RARE);
@@ -1284,8 +1386,7 @@ void HeadlessPlayerSession::Send_Vehicle(std::size_t index, int recipient, BYTE 
         packet.Add(false); // Vehicle delivered by a factory.
     }
     if ((dirty & NetworkObjectClass::BIT_OCCASIONAL) == NetworkObjectClass::BIT_OCCASIONAL) {
-        const auto shield_type = Armor ? Headless_Armor_Index(*Armor, definition.ShieldSaveId) : 0;
-        Write_Defense(packet, definition.Health, definition.Shield, shield_type);
+        Write_Defense(packet, vehicle.Health, vehicle.Shield, vehicle.ShieldType);
     }
     packet.Add(0); // Total rounds in the vehicle weapon.
     if (definition.UsesVehiclePhysics) {

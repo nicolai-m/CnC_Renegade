@@ -39,6 +39,7 @@ constexpr uint32 DefenseVariables = 914991020;
 constexpr uint32 AggregateDefinitionVariables = 8281442;
 constexpr uint32 GameObjectVariables = 910991407;
 constexpr uint32 PhysicalObjectVariables = 910991146;
+constexpr uint32 PhysicalDefinitionVariables = 909991657;
 constexpr uint32 VehicleDefinitionVariables = 930991657;
 constexpr uint32 TransitionVariables = 0x11051106;
 
@@ -109,6 +110,7 @@ struct VehicleDefinition {
     enum Type { Car, Tank, Bike, Flying, Turret };
     int Kind = Car;
     int Seats = 2; // VehicleGameObjDef default for saves without NumSeats.
+    int KilledExplosion = 0;
     std::vector<OBBoxClass> Entrances;
     std::vector<Vector3> Exits;
 };
@@ -124,7 +126,7 @@ void Read_Vehicle_Definition(LevelReader &reader, int &definition_id, VehicleDef
 {
     reader.Require(depth < 24, "Vehicle definition chunks are nested too deeply");
     reader.Each_Chunk([&](uint32 part) {
-        if (part == DefinitionVariables || part == VehicleDefinitionVariables) {
+        if (part == DefinitionVariables || part == VehicleDefinitionVariables || part == PhysicalDefinitionVariables) {
             reader.Each_Micro([&](uint32 field) {
                 if (part == DefinitionVariables && field == 1) {
                     definition_id = reader.Value<sint32>();
@@ -132,6 +134,8 @@ void Read_Vehicle_Definition(LevelReader &reader, int &definition_id, VehicleDef
                     vehicle.Kind = reader.Value<sint32>();
                 } else if (part == VehicleDefinitionVariables && field == 32) {
                     vehicle.Seats = reader.Value<sint32>();
+                } else if (part == PhysicalDefinitionVariables && field == 20) {
+                    vehicle.KilledExplosion = reader.Value<sint32>();
                 }
             });
         } else if (part == TransitionVariables) {
@@ -396,8 +400,13 @@ void Read_Vehicle_Parts(LevelReader &reader, SavedVehicle &vehicle, int depth = 
                 } else if (part == DefenseVariables) {
                     switch (field) {
                     case 3: vehicle.State.Health = reader.Value<float>(); break;
+                    case 4: vehicle.State.HealthMax = reader.Value<float>(); break;
+                    case 5: vehicle.State.SkinSaveId = reader.Value<sint32>(); break;
                     case 6: vehicle.State.Shield = reader.Value<float>(); break;
+                    case 7: vehicle.State.ShieldMax = reader.Value<float>(); break;
                     case 8: vehicle.State.ShieldSaveId = reader.Value<sint32>(); break;
+                    case 13: vehicle.State.DamagePoints = reader.Value<float>(); break;
+                    case 14: vehicle.State.DeathPoints = reader.Value<float>(); break;
                     }
                 }
             });
@@ -628,10 +637,17 @@ void HeadlessLevel::Load_Dynamic(const GameDataFile &data, const GameDataFile &d
             reader.Require(part != physics.end() && !part->second.AssetName.empty() && part->second.AssetName.size() < 256,
                 "Vehicle is missing its saved physics model");
             reader.Require(std::isfinite(vehicle.Health) && vehicle.Health >= 0 &&
-                std::isfinite(vehicle.Shield) && vehicle.Shield >= 0, "Invalid vehicle defense data");
+                std::isfinite(vehicle.HealthMax) && vehicle.HealthMax >= 0 &&
+                std::isfinite(vehicle.Shield) && vehicle.Shield >= 0 &&
+                std::isfinite(vehicle.ShieldMax) && vehicle.ShieldMax >= 0 &&
+                std::isfinite(vehicle.DamagePoints) && std::isfinite(vehicle.DeathPoints),
+                "Invalid vehicle defense data");
+            vehicle.HealthMax = std::max(vehicle.HealthMax, vehicle.Health);
+            vehicle.ShieldMax = std::max(vehicle.ShieldMax, vehicle.Shield);
             vehicle.Model = part->second.AssetName;
             vehicle.Transform = part->second.Transform;
             vehicle.Seats = definition->second.Seats;
+            vehicle.KilledExplosion = definition->second.KilledExplosion;
             vehicle.UsesVehiclePhysics = definition->second.Kind != VehicleDefinition::Turret;
             vehicle.Tracked = definition->second.Kind == VehicleDefinition::Tank;
             vehicle.Aircraft = definition->second.Kind == VehicleDefinition::Flying;

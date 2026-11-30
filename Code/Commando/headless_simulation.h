@@ -53,9 +53,12 @@ public:
     bool Set_Move_Input(int player_id, const Vector2 &direction);
     void Set_Soldier_Solid(int player_id, bool solid);
     const Vehicle &Vehicle_State(std::size_t index) const { return Vehicles[index].State; }
-    void Set_Vehicle_Driver(std::size_t index, int player_id, const Vector3 &position);
+    void Set_Vehicle_Driver(std::size_t index, int player_id, const Vector3 &position, bool grounded_exit = true);
     void Set_Vehicle_Input(std::size_t index, const Vector3 &input, float turn = 0);
     std::optional<Vector3> Find_Vehicle_Exit(std::size_t index) const;
+    Vector3 Find_Wreck_Exit(std::size_t index) const;
+    void Deactivate_Vehicle(std::size_t index);
+    OBBoxClass Vehicle_Bounds(std::size_t index) const;
     void Advance(Clock::duration elapsed);
 
 private:
@@ -71,6 +74,7 @@ private:
         Vehicle State;
         float Speed = 0;
         bool Settled = false;
+        bool Active = true;
     };
 
     OBBoxClass Vehicle_Box(std::size_t index, const Matrix3D &pose) const;
