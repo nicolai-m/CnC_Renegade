@@ -218,8 +218,16 @@ soft-target penetration limit. After applying each hit, the server checks
 the target's skin and remaining shield against `[Soft_Armor]` in
 `armor.ini`. A hard target or static obstacle stops the projectile, and
 the server tracks already penetrated objects across simulation ticks.
-Persistent burn damage and the original turret traverse limits and animation
-still need to be ported.
+
+Infantry can catch fire after a damaging hit. The server reads the original
+`Fire` and `CNC_Fire` probabilities, durations, damage rates, warheads and
+skin immunities from `armor.ini`. A hit of the same mode renews the timer
+and retains the original damage owner. Burn damage uses the ordinary armor,
+scoring and kill rules. While a soldier is seated, the timer advances and
+the vehicle protects the soldier from the burn. The original soldier update
+also carries the current burn mode for active clients and late joiners.
+Other special damage modes and the original turret traverse limits and
+animation still need to be ported.
 
 Infantry weapons and nearby C4 explosions damage placed ground vehicles and
 VTOL aircraft according to the vehicle's saved armor. Repair guns restore
@@ -290,7 +298,9 @@ moving target, and detonation at the end of flight. The burst case checks
 shared trigger limits, resuming held fire, rearming after release, and exact
 projectile and ammunition counts. The penetration case checks hard shields,
 continued travel when a shield breaks, the per-projectile target limit, and
-single-hit behavior across simulation ticks. Two original EA 1.038
+single-hit behavior across simulation ticks. The burn case checks skin
+immunity, damage and ownership after re-ignition, replication to a late
+joiner, and expiration. Two original EA 1.038
 clients received the same damage updates when the Nod Buggy and GDI Humvee
 fired in the open and the GDI Orca fired its rockets and secondary machine gun
 while hovering on `C&C_Walls_Flying.mix`.

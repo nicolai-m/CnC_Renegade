@@ -119,6 +119,17 @@ struct HeadlessArmorType {
 using HeadlessArmorTable = std::vector<HeadlessArmorType>;
 unsigned Headless_Armor_Index(const HeadlessArmorTable &armor, int save_id);
 
+enum class HeadlessBurnMode : int { Fire = 1, CncFire = 4 }; // SoldierGameObj's wire values.
+
+struct HeadlessBurnRule {
+    HeadlessBurnMode Mode;
+    float Duration;
+    float DamagePerSecond;
+    unsigned Warhead;
+    float Probability;
+    std::vector<bool> ImmuneSkins;
+};
+
 struct HeadlessJoinData {
     std::uint32_t VersionKey = 0;
     std::uint32_t ExeCRC = 0;
@@ -127,6 +138,7 @@ struct HeadlessJoinData {
     std::array<HeadlessSoldierPreset, 2> Soldiers; // Nod, GDI.
     std::map<int, HeadlessExplosionDefinition> Explosions;
     std::map<int, HeadlessSpawnWeapon> VehicleWeapons;
+    std::map<unsigned, HeadlessBurnRule> BurnRules;
 };
 
 enum class HeadlessSpawnCharacter { Minigunner, Engineer, Technician };

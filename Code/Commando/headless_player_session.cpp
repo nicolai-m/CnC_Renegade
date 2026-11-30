@@ -78,6 +78,7 @@ HeadlessPlayerSession::HeadlessPlayerSession(const HeadlessCollision &collision,
 void HeadlessPlayerSession::Set_Combat_Rules(const HeadlessJoinData &data, bool friendly_fire, bool repair_buildings)
 {
     Armor = &data.Armor;
+    BurnRules = &data.BurnRules;
     Explosions = &data.Explosions;
     VehicleWeapons = &data.VehicleWeapons;
     FriendlyFire = friendly_fire;
@@ -322,6 +323,10 @@ void HeadlessPlayerSession::End_Combat()
     Bullets.clear();
     for (auto &[id, peer] : Peers) {
         Release_Occupant(id, peer);
+        if (peer.Burn) {
+            peer.Burn.reset();
+            peer.DefenseChanged = true;
+        }
         if (peer.DefenseChanged) {
             Publish_Player(id, peer);
         }
@@ -1149,7 +1154,7 @@ void HeadlessPlayerSession::Apply_Vehicle_Damage(std::size_t index, const Offens
     Send_Map_Object_Deletion(std::exchange(vehicle.ObjectId, 0));
 }
 
-void HeadlessPlayerSession::Apply_Soldier_Damage(int player_id, Peer &peer, const Offense &attack)
+void HeadlessPlayerSession::Apply_Soldier_Damage(int player_id, Peer &peer, const Offense &attack, bool check_ignition)
 {
     if (peer.Vehicle) {
         return;
@@ -1164,6 +1169,9 @@ void HeadlessPlayerSession::Apply_Soldier_Damage(int player_id, Peer &peer, cons
     const double points = Apply_Physical_Damage(attack, damage_allowed, peer.Skin, peer.ShieldType,
         peer.HealthMax, peer.ShieldMax, peer.Health, peer.Shield) * peer.DamagePoints;
     peer.DefenseChanged |= peer.Health != previous_health || peer.Shield != previous_shield;
+    if (check_ignition && (peer.Health < previous_health || peer.Shield < previous_shield)) {
+        Ignite_Soldier(peer, attack);
+    }
     const bool fatal = peer.Health == 0;
     if (points != 0 || fatal) {
         Hits.push_back({player_id, team, attack.ShooterObject, points, peer.DeathPoints, fatal});
@@ -1175,6 +1183,51 @@ void HeadlessPlayerSession::Apply_Soldier_Damage(int player_id, Peer &peer, cons
         peer.ReloadRequested = false;
         Simulation.Set_Move_Input(player_id, peer.MoveAxes);
         Simulation.Set_Soldier_Solid(player_id, false);
+    }
+}
+
+void HeadlessPlayerSession::Ignite_Soldier(Peer &peer, const Offense &attack)
+{
+    if (!BurnRules) {
+        return;
+    }
+    const auto found = BurnRules->find(attack.Warhead);
+    if (found == BurnRules->end()) {
+        return;
+    }
+    const auto &rule = found->second;
+    if (peer.Skin < rule.ImmuneSkins.size() && rule.ImmuneSkins[peer.Skin]) {
+        return;
+    }
+    if (peer.Health > 0 && (rule.Probability <= 0 ||
+        (rule.Probability < 1 && std::uniform_real_distribution<float>(0, 1)(SpreadRandom) >= rule.Probability))) {
+        return;
+    }
+    if (peer.Burn && peer.Burn->Rule->Mode == rule.Mode) {
+        // A hit of the same mode renews the timer while preserving the original damager.
+        peer.Burn->Remaining = rule.Duration;
+    } else {
+        peer.Burn = ActiveBurn{&rule, attack.ShooterObject, attack.Team, rule.Duration};
+    }
+}
+
+void HeadlessPlayerSession::Advance_Burns(double seconds)
+{
+    for (auto &[id, peer] : Peers) {
+        if (!peer.Ready || peer.Health <= 0 || !peer.Burn) {
+            continue;
+        }
+        auto &burn = *peer.Burn;
+        const double active = std::min(seconds, burn.Remaining);
+        burn.Remaining -= active;
+        const float damage = static_cast<float>(active * burn.Rule->DamagePerSecond);
+        if (damage > 0 && !peer.Vehicle) {
+            Apply_Soldier_Damage(id, peer, {burn.ShooterObject, burn.ShooterTeam, damage, burn.Rule->Warhead}, false);
+        }
+        if (burn.Remaining <= 0 && peer.Health > 0) {
+            peer.Burn.reset();
+            peer.DefenseChanged = true;
+        }
     }
 }
 
@@ -1607,6 +1660,7 @@ void HeadlessPlayerSession::Advance(HeadlessSimulation::Clock::duration elapsed)
     }
     const auto weapon_elapsed = std::min(elapsed, std::chrono::duration_cast<Duration>(100ms));
     const float movement_seconds = std::chrono::duration<float>(weapon_elapsed).count();
+    Advance_Burns(std::chrono::duration<double>(elapsed).count());
     Advance_Bullets(movement_seconds);
     Advance_Charges(std::chrono::duration<double>(elapsed).count(), movement_seconds);
     for (std::size_t index = 0; index < Vehicles.size(); ++index) {
@@ -1854,7 +1908,10 @@ void HeadlessPlayerSession::Write_Frequent(cPacket &packet, int peer_id, const P
         packet.Add(soldier.Velocity.Y);
         packet.Add(soldier.Velocity.Z);
     }
-    packet.Add(false); // Special damage.
+    packet.Add(peer.Burn.has_value());
+    if (peer.Burn) {
+        packet.Add(static_cast<int>(peer.Burn->Rule->Mode));
+    }
     Write_Smart_Frequent(packet, peer.Target, fire_controls, Vector3(peer.MoveAxes.X, peer.MoveAxes.Y, 0));
 }
 

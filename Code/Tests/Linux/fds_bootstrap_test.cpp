@@ -376,7 +376,7 @@ void Check_Soldier_Simulation(const HeadlessCollision &collision)
         "A soldier who walks off the terrain should fall");
 }
 
-enum class VehicleArmament { None, Standard, Burst, Piercing };
+enum class VehicleArmament { None, Standard, Burst, Piercing, Burn, BurnImmune };
 
 std::string Definitions(bool with_repair_weapon = false, VehicleArmament vehicle_armament = VehicleArmament::None)
 {
@@ -881,6 +881,7 @@ struct Join_Client_State {
     std::map<int, int> Rounds;
     std::map<int, ULONG> FireControls;
     std::map<int, Defense> Vitals;
+    std::map<int, int> BurnModes;
     std::map<int, int> Buildings; // Preset ID to network object ID.
     std::map<int, Defense> BuildingVitals;
     std::map<int, bool> BuildingDestroyed;
@@ -1129,7 +1130,10 @@ void Read_Soldier_Frequent(cPacket &packet, Join_Client_State &client, int objec
             Field<float>(packet);
         }
     }
-    Check(!Field<bool>(packet) && !Field<bool>(packet), "Unexpected damage or host bone");
+    const int burn = Field<bool>(packet) ? Field<int>(packet) : 0;
+    Check((burn == 0 || burn == static_cast<int>(HeadlessBurnMode::Fire) ||
+        burn == static_cast<int>(HeadlessBurnMode::CncFire)) && !Field<bool>(packet), "Unexpected burn mode or host bone");
+    client.BurnModes[object] = burn;
     Read_Join_Position_Y(packet, client.MapCRC); // Target position.
     packet.Get_Bits(bits, ControlClass::NUM_BOOLEAN_CONTINUOUS);
     client.FireControls[object] = bits;
@@ -2674,6 +2678,48 @@ void Check_Vehicle_Weapons(const HeadlessCollision &collision, const HeadlessJoi
     advance();
     controls(driver_client, driver, true, action, 0);
     pump([&] { return SecondJoinClient.VehicleDriver.at(vehicle) == driver && state(starting_rounds, 100); });
+    if (armament == VehicleArmament::Burn || armament == VehicleArmament::BurnImmune) {
+        const auto burn_mode = [&](int mode) {
+            return FirstJoinClient.BurnModes.at(target) == mode && SecondJoinClient.BurnModes.at(target) == mode;
+        };
+        const int flame = static_cast<int>(HeadlessBurnMode::CncFire);
+        controls(driver_client, driver, false, 0, 1, false);
+        session.Advance(20ms);
+        for (int tick = 0; tick < 30; ++tick) {
+            session.Advance(20ms);
+        }
+        if (armament == VehicleArmament::BurnImmune) {
+            pump([&] { return state(5, 90) && burn_mode(0); });
+            Check(session.Take_Combat_Hits().size() == 1, "Fire immunity blocked the direct hit or allowed burn damage");
+            return;
+        }
+        pump([&] { return state(5, 84) && burn_mode(flame); });
+        LateJoinClient.JoiningActiveCombat = true;
+        Connect_Join_Client(gunner_client, u"Late", u"testpass", JoinKey, Receive_Late_Join);
+        pump([&] { return LateJoinClient.OptionsTime.has_value(); });
+        Send_Bio(gunner_client, u"Late", PLAYERTYPE_NOD, 1, "C&C_Test.mix");
+        pump([&] { return LateJoinClient.GameDataTime.has_value(); });
+        Check(LateJoinClient.BurnModes.at(target) == flame, "A late joiner did not see the current burn");
+
+        const int gunner = LateJoinClient.Soldiers.at(3);
+        controls(gunner_client, gunner, true, action, 0, false);
+        controls(gunner_client, gunner, false, 0, 1, false);
+        session.Advance(20ms);
+        for (int tick = 0; tick < 55; ++tick) {
+            session.Advance(20ms);
+        }
+        pump([&] { return state(4, 64) && burn_mode(0) && LateJoinClient.BurnModes.at(target) == 0; });
+        const auto hits = session.Take_Combat_Hits();
+        Check(std::count_if(hits.begin(), hits.end(), [=](const auto &hit) { return hit.ShooterSoldier == gunner; }) == 1 &&
+            std::all_of(hits.begin(), hits.end(), [=](const auto &hit) {
+                return hit.VictimPeer == 2 && !hit.Fatal && (hit.ShooterSoldier == driver || hit.ShooterSoldier == gunner);
+            }), "Refreshing a burn changed its owner or victim");
+        for (int step = 0; step < 5; ++step) {
+            session.Advance(100ms);
+        }
+        Check(session.Take_Combat_Hits().empty(), "Burn damage continued after the timer expired");
+        return;
+    }
     if (piercing) {
         Connect_Join_Client(gunner_client, u"Late", u"testpass", JoinKey, Receive_Late_Join);
         pump([&] { return LateJoinClient.OptionsTime.has_value(); });
@@ -3373,14 +3419,22 @@ int main(int argc, char **argv)
             [&](const std::string &name) { return vehicles_archive.Find(name); }, vehicles_archive.Find("vehicles.dep"));
         Check_Vehicle_Combat(vehicle_combat_collision, repair_join_data);
         const HeadlessArmorTable piercing_armor{{17, {{0.5f, 0}}, true}, {23, {{2, 1}}}};
-        for (const auto armament : {VehicleArmament::Standard, VehicleArmament::Burst, VehicleArmament::Piercing}) {
+        const HeadlessArmorTable burn_armor{{17, {{0.5f, 0}, {1, 0}}}, {23, {{2, 0}, {1, 0}}}};
+        for (const auto armament : {VehicleArmament::Standard, VehicleArmament::Burst, VehicleArmament::Piercing,
+                VehicleArmament::Burn, VehicleArmament::BurnImmune}) {
             Write_Archive(data / "vehicle-weapons.dbs", {{"OBJECTS.DDB", Definitions(false, armament)}});
             const MixArchive vehicle_weapons_archive(data / "vehicle-weapons.dbs");
             const bool piercing = armament == VehicleArmament::Piercing;
-            const auto vehicle_weapons_data = Load_Headless_Join_Data(838, piercing ? piercing_armor : charge_armor,
+            const bool burn = armament == VehicleArmament::Burn || armament == VehicleArmament::BurnImmune;
+            const auto &armor_rules = piercing ? piercing_armor : (burn ? burn_armor : charge_armor);
+            auto vehicle_weapons_data = Load_Headless_Join_Data(838, armor_rules,
                 core.Find("strings.tdb").value(),
                 vehicle_weapons_archive.Find("objects.ddb").value(), std::nullopt,
                 [](const std::string &) { return std::nullopt; });
+            if (burn) {
+                vehicle_weapons_data.BurnRules.emplace(0, HeadlessBurnRule{HeadlessBurnMode::CncFire, 1, 10, 1, 1,
+                    {armament == VehicleArmament::BurnImmune}});
+            }
             Check_Vehicle_Weapons(vehicle_combat_collision, vehicle_weapons_data, armament);
         }
         Check_Proximity_Combat(vehicle_combat_collision, proximity_join_data);

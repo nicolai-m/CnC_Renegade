@@ -399,7 +399,12 @@ void Check_Chunks(const GameDataFile &data, const std::string &name)
     }
 }
 
-HeadlessArmorTable Load_Armor(const GameDataFile &armor)
+struct ArmorData {
+    HeadlessArmorTable Types;
+    std::map<unsigned, HeadlessBurnRule> BurnRules;
+};
+
+ArmorData Load_Armor(const GameDataFile &armor)
 {
     auto file = armor.Open();
     std::string text(armor.Length, '\0');
@@ -419,30 +424,56 @@ HeadlessArmorTable Load_Armor(const GameDataFile &armor)
         const auto result = std::from_chars(text.data(), text.data() + text.size(), value);
         return result.ec == std::errc{} && result.ptr == text.data() + text.size() && std::isfinite(value) ? value : fallback;
     };
-    std::vector<std::string> warheads;
-    for (const auto &key : order["warhead_types"]) {
-        warheads.push_back(Fold_Ascii(get("warhead_types", key)));
-    }
-    std::vector<std::string> soft_armor;
-    for (const auto &key : order["soft_armor"]) {
-        soft_armor.push_back(Fold_Ascii(get("soft_armor", key)));
-    }
-    HeadlessArmorTable types;
+    const auto names = [&](const std::string &section) {
+        std::vector<std::string> result;
+        for (const auto &key : order[section]) {
+            result.push_back(Fold_Ascii(get(section, key)));
+        }
+        return result;
+    };
+    const auto warheads = names("warhead_types");
+    const auto soft_armor = names("soft_armor");
+    const auto armor_names = names("armor_types");
+    ArmorData result;
     // The original INI loader uses file order for network indices and separate saved IDs in objects.ddb.
-    for (const auto &key : order["armor_types"]) {
-        const auto name = Fold_Ascii(get("armor_types", key));
+    for (const auto &name : armor_names) {
         const auto saved = get("armor_save_ids", name);
         int id = -100;
-        const auto result = std::from_chars(saved.data(), saved.data() + saved.size(), id);
-        HeadlessArmorType type{result.ec == std::errc{} && result.ptr == saved.data() + saved.size() ? id : -100, {}};
+        const auto parsed = std::from_chars(saved.data(), saved.data() + saved.size(), id);
+        HeadlessArmorType type{parsed.ec == std::errc{} && parsed.ptr == saved.data() + saved.size() ? id : -100, {}};
         type.Soft = std::find(soft_armor.begin(), soft_armor.end(), name) != soft_armor.end();
         for (const auto &warhead : warheads) {
             type.Warheads.push_back({coefficient("scale_" + name, warhead, 1.0f),
                 coefficient("shield_" + name, warhead, 0.0f)});
         }
-        types.push_back(std::move(type));
+        result.Types.push_back(std::move(type));
     }
-    return types;
+    const std::pair<std::string, HeadlessBurnMode> modes[]{
+        {"fire", HeadlessBurnMode::Fire}, {"cnc_fire", HeadlessBurnMode::CncFire}};
+    for (const auto &[name, mode] : modes) {
+        const auto section = "special_damage_" + name;
+        const float duration = coefficient(section, "duration", 0);
+        const float damage = coefficient(section, "scale", 1);
+        if (duration <= 0 || damage < 0 || warheads.empty()) {
+            continue;
+        }
+        const auto tick_warhead = Fold_Ascii(get(section, "warhead"));
+        const auto found = std::find(warheads.begin(), warheads.end(), tick_warhead);
+        const unsigned damage_warhead = found == warheads.end() ? 0 : static_cast<unsigned>(found - warheads.begin());
+        const auto impervious = names("impervious_" + name);
+        std::vector<bool> immune_skins;
+        for (const auto &armor_name : armor_names) {
+            immune_skins.push_back(std::find(impervious.begin(), impervious.end(), armor_name) != impervious.end());
+        }
+        for (unsigned i = 0; i < warheads.size(); ++i) {
+            if (Fold_Ascii(get("special_damage_type", warheads[i])) == name) {
+                const float probability = coefficient("special_damage_probability", warheads[i], 0);
+                result.BurnRules.emplace(i, HeadlessBurnRule{mode, duration, damage, damage_warhead,
+                    std::clamp(probability, 0.0f, 1.0f), immune_skins});
+            }
+        }
+    }
+    return result;
 }
 
 std::vector<HeadlessMap> Load_Game_Data(const fs::path &directory, const Settings &settings)
@@ -463,7 +494,7 @@ std::vector<HeadlessMap> Load_Game_Data(const fs::path &directory, const Setting
         throw std::runtime_error("Cannot read armor.ini");
     }
 
-    const auto armor_table = settings.ClientBuild ? Load_Armor(armor_data) : HeadlessArmorTable{};
+    const auto armor_rules = settings.ClientBuild ? Load_Armor(armor_data) : ArmorData{};
     const auto find_core = [&](const std::string &name) { return Find_Optional_Asset(directory, core, name); };
     std::vector<HeadlessMap> maps;
     maps.reserve(settings.Maps.size());
@@ -492,8 +523,9 @@ std::vector<HeadlessMap> Load_Game_Data(const fs::path &directory, const Setting
             HeadlessPlayerSession::Validate_Map(collision);
             HeadlessJoinData join;
             if (settings.ClientBuild) {
-                join = Load_Headless_Join_Data(*settings.ClientBuild, armor_table, strings, definitions,
+                join = Load_Headless_Join_Data(*settings.ClientBuild, armor_rules.Types, strings, definitions,
                     map_definitions, find_core, settings.SpawnCharacter);
+                join.BurnRules = armor_rules.BurnRules;
             }
             maps.push_back({map, std::move(collision), std::move(join)});
         } catch (const std::runtime_error &error) {
