@@ -191,6 +191,7 @@ struct HeadlessCollision::Loader {
     struct Hierarchy {
         std::vector<Matrix3D> Pose;
         std::vector<std::string> Pivots;
+        std::vector<std::size_t> Parents;
     };
 
     const FindAsset &Find;
@@ -315,7 +316,7 @@ struct HeadlessCollision::Loader {
             "Invalid W3D hierarchy counts");
         const bool add_root = header->Version < W3D_MAKE_VERSION(3, 0);
         // HTreeClass::Base_Update uses the instance transform for pivot zero.
-        Hierarchy hierarchy{{Matrix3D(true)}, {""}};
+        Hierarchy hierarchy{{Matrix3D(true)}, {""}, {0}};
         auto &pose = hierarchy.Pose;
         pose.reserve(pivots->size() + add_root);
         for (std::size_t i = add_root ? 0 : 1; i < pivots->size(); ++i) {
@@ -327,6 +328,7 @@ struct HeadlessCollision::Loader {
                 std::isfinite(rot[1]) && std::isfinite(rot[2]) && std::isfinite(rot[3]), "Invalid W3D pivot");
             pose.push_back(pose[parent] * Matrix3D(Quaternion(rot[0], rot[1], rot[2], rot[3]), position));
             hierarchy.Pivots.push_back(Name(pivot.Name));
+            hierarchy.Parents.push_back(parent);
         }
         Hierarchies.try_emplace(Name(header->Name), std::move(hierarchy));
     }
@@ -505,21 +507,30 @@ struct HeadlessCollision::Loader {
         if (!bones) {
             return mount;
         }
-        const auto pivot = [&](const std::string &key) -> std::optional<Matrix3D> {
+        const auto pivot = [&](const std::string &key) -> std::optional<std::size_t> {
             const auto found = std::find(bones->Pivots.begin(), bones->Pivots.end(), key);
             return found == bones->Pivots.end() ? std::nullopt :
-                std::optional<Matrix3D>(bones->Pose[found - bones->Pivots.begin()]);
+                std::optional<std::size_t>(found - bones->Pivots.begin());
         };
+        const auto turret = pivot("turret");
+        if (turret) {
+            mount.Turret = bones->Pose[*turret].Get_Translation();
+        }
         const std::array<std::string, 4> muzzles{"muzzlea0", "muzzlea1", "muzzleb0", "muzzleb1"};
         for (std::size_t i = 0; i < muzzles.size(); ++i) {
-            mount.Muzzles[i] = pivot(muzzles[i]);
-        }
-        if (const auto turret = pivot("turret")) {
-            mount.Turret = turret->Get_Translation();
+            if (const auto muzzle = pivot(muzzles[i])) {
+                mount.Muzzles[i] = bones->Pose[*muzzle];
+                for (std::size_t bone = *muzzle; turret && bone != 0; bone = bones->Parents[bone]) {
+                    if (bone == *turret) {
+                        mount.RotatesWithTurret[i] = true;
+                        break;
+                    }
+                }
+            }
         }
         for (int i = 0; i < seats; ++i) {
             if (const auto seat = pivot("seat" + std::to_string(i))) {
-                mount.Seats[i] = seat->Get_Translation();
+                mount.Seats[i] = bones->Pose[*seat].Get_Translation();
             }
         }
         return mount;

@@ -11,6 +11,13 @@
 
 #include "headless_collision.h"
 
+struct HeadlessHomingDefinition {
+    float TurnRate;
+    float RandomScale;
+    bool ExplodeOnTerrain;
+    bool ExplodeOnExpiry;
+};
+
 struct HeadlessBulletDefinition {
     float Damage;
     unsigned Warhead;
@@ -18,6 +25,7 @@ struct HeadlessBulletDefinition {
     float Speed;
     float Spread;
     int Explosion = 0;
+    std::optional<HeadlessHomingDefinition> Homing;
 };
 
 struct HeadlessExplosionDefinition {

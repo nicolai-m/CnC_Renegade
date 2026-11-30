@@ -95,6 +95,10 @@ struct AmmoDefinition {
     float Spread = 0;
     int SprayCount = 1;
     int SoftPierceLimit = 0;
+    float TurnRate = 0;
+    float RandomTrackingScale = 0;
+    bool TimeActivated = false;
+    bool TerrainActivated = false;
     bool Tracking = false;
     bool Beam = false;
     int Explosion = 0;
@@ -278,8 +282,12 @@ void Read_Ammo(BoundedChunkReader &reader, EquipmentDefinitions &equipment)
                 case 11: ammo.SprayCount = reader.Value<sint32>(); break;
                 case 15: ammo.BurstMax = reader.Value<sint32>(); break;
                 case 17: ammo.SoftPierceLimit = reader.Value<sint32>(); break;
+                case 18: ammo.TurnRate = reader.Value<float>(); break;
+                case 19: ammo.TimeActivated = reader.Value<uint8>() != 0; break;
+                case 20: ammo.TerrainActivated = reader.Value<uint8>() != 0; break;
                 case 21: ammo.Tracking = reader.Value<uint8>() != 0; break;
                 case 24: ammo.Explosion = reader.Value<sint32>(); break;
+                case 25: ammo.RandomTrackingScale = reader.Value<float>(); break;
                 case 27: ammo.ChargeSeconds = reader.Value<float>(); break;
                 case 31: ammo.RoundCost = reader.Value<sint32>(); break;
                 case 32: ammo.Type = reader.Value<sint32>(); break;
@@ -492,13 +500,20 @@ std::optional<HeadlessFireMode> Get_Fire_Mode(const EquipmentDefinitions &equipm
         explosion != equipment.Explosions.end() && std::isfinite(explosion->second.Radius) &&
         explosion->second.Radius >= 0 && std::isfinite(explosion->second.Damage) && explosion->second.Damage >= 0 &&
         !armor.empty() && explosion->second.Warhead < armor.front().Warheads.size());
+    const bool valid_tracking = !ammo.Tracking || (style == FireStyle::Vehicle && ammo.Speed < 400 &&
+        std::isfinite(ammo.TurnRate) && ammo.TurnRate >= 0 &&
+        std::isfinite(ammo.RandomTrackingScale) && ammo.RandomTrackingScale >= 0 && ammo.RandomTrackingScale <= 1);
     if (ammo.Warhead >= 0 && std::isfinite(ammo.Damage) && valid_damage &&
         std::isfinite(ammo.Range) && ammo.Range > 0 && ammo.Range <= 1000 &&
         std::isfinite(ammo.Speed) && ammo.Speed > 0 &&
         std::isfinite(ammo.Spread) && ammo.Spread >= 0 && ammo.Spread <= 1 &&
-        ammo.Gravity == 0 && ammo.SprayCount <= 1 && ammo.SoftPierceLimit <= 1 && !ammo.Tracking && valid_explosion) {
+        ammo.Gravity == 0 && ammo.SprayCount <= 1 && ammo.SoftPierceLimit <= 1 && valid_tracking && valid_explosion) {
         mode.Bullet = HeadlessBulletDefinition{ammo.Damage, static_cast<unsigned>(ammo.Warhead),
-            ammo.Range, ammo.Speed, ammo.Spread, ammo.Explosion};
+            ammo.Range, ammo.Speed, ammo.Spread, ammo.Explosion, {}};
+        if (ammo.Tracking) {
+            mode.Bullet->Homing = HeadlessHomingDefinition{ammo.TurnRate, ammo.RandomTrackingScale,
+                ammo.TerrainActivated, ammo.TimeActivated};
+        }
     }
     if (style == FireStyle::RepairBeam && !mode.Bullet) {
         return std::nullopt;

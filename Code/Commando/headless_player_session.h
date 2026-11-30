@@ -96,6 +96,16 @@ private:
         unsigned Warhead;
     };
 
+    struct HomingFlight {
+        HeadlessHomingDefinition Definition;
+        Vector3 Target;
+        int TargetObject = 0;
+        int TargetPeer = 0;
+        std::optional<std::size_t> TargetVehicle;
+        Vector3 Error{0, 0, 0};
+        float ErrorRemaining = 0;
+    };
+
     struct Bullet {
         Offense Attack;
         Vector3 Position;
@@ -104,6 +114,7 @@ private:
         float RemainingTravel;
         std::optional<std::size_t> FiringVehicle;
         int Explosion = 0;
+        std::optional<HomingFlight> Homing;
     };
 
     struct SoldierIntersection {
@@ -188,7 +199,12 @@ private:
         bool primary);
     void Fire_Bullet(const Peer &peer, int team, const Vector3 &start, Vector3 direction,
         const HeadlessBulletDefinition &definition, std::optional<std::size_t> vehicle = std::nullopt);
+    HomingFlight Acquire_Homing_Target(const Bullet &bullet, const HeadlessHomingDefinition &definition,
+        const Vector3 &target) const;
+    void Steer_Bullet(Bullet &bullet, float seconds);
     bool Trace_Bullet(const Bullet &bullet, const Vector3 &end);
+    void Detonate_Bullet(const Bullet &bullet, const Vector3 &position, int victim = 0,
+        const std::vector<int> &ejected_soldiers = {});
     std::optional<SoldierIntersection> Cast_Soldiers(const LineSegClass &ray, int ignore_object, float limit) const;
     std::optional<VehicleIntersection> Cast_Vehicles(const LineSegClass &ray, float limit,
         std::optional<std::size_t> ignored_vehicle = std::nullopt) const;

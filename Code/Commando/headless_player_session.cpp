@@ -41,6 +41,7 @@ constexpr double PositionResolution = 0.2;
 constexpr ULONG FirePrimary = 1u << (ControlClass::BOOLEAN_WEAPON_FIRE_PRIMARY - ControlClass::BOOLEAN_CONTINUOUS_FIRST);
 constexpr ULONG FireSecondary = 1u << (ControlClass::BOOLEAN_WEAPON_FIRE_SECONDARY - ControlClass::BOOLEAN_CONTINUOUS_FIRST);
 constexpr float InstantBulletSpeed = 400.0f; // BulletManager::Create_Bullet.
+constexpr float HomingAimTolerance = 0.25f; // The client's reticle position is quantized.
 constexpr std::size_t MaxActiveBullets = 4096;
 constexpr std::size_t MaxActiveCharges = 4096;
 constexpr int TeamMineLimit = 30; // C4GameObj::Maintain_C4_Limit excludes timed charges.
@@ -731,21 +732,23 @@ void HeadlessPlayerSession::Fire_Vehicle_Bullet(std::size_t index, const Peer &g
     const auto &pose = Simulation.Vehicle_State(index).Transform;
     const auto &mount = Simulation.Map_Collision().Vehicle_Weapon_Mount(index);
     const std::size_t first = primary ? 0 : 2;
-    auto muzzle = mount.Muzzles[first + (vehicle.ShotsFired++ & 1u)];
-    if (!muzzle) {
-        muzzle = mount.Muzzles[first] ? mount.Muzzles[first] : mount.Muzzles[0];
+    std::size_t muzzle_index = first + (vehicle.ShotsFired++ & 1u);
+    if (!mount.Muzzles[muzzle_index]) {
+        muzzle_index = mount.Muzzles[first] ? first : 0;
     }
+    const auto &muzzle = mount.Muzzles[muzzle_index];
     auto start = pose * Vector3(0, 0, 0.8f);
     auto direction = gunner.Target - start;
     if (muzzle) {
-        if (mount.Turret) {
+        if (mount.Turret && (!definition.Homing || mount.RotatesWithTurret[muzzle_index])) {
             Vector3 target;
             Matrix3D::Inverse_Transform_Vector(pose, gunner.Target, &target);
             const auto aim = target - *mount.Turret;
             Matrix3D yaw(true);
             yaw.Rotate_Z(std::atan2(aim.Y, aim.X));
             start = pose * (*mount.Turret + yaw * (muzzle->Get_Translation() - *mount.Turret));
-            direction = gunner.Target - start;
+            direction = definition.Homing ? pose.Rotate_Vector(yaw.Rotate_Vector(muzzle->Get_X_Vector())) :
+                gunner.Target - start;
         } else {
             const auto world_muzzle = pose * *muzzle;
             start = world_muzzle.Get_Translation();
@@ -773,11 +776,97 @@ void HeadlessPlayerSession::Fire_Bullet(const Peer &peer, int team, const Vector
         direction = direction * std::cos(angle) + (right * std::cos(theta) + up * std::sin(theta)) * std::sin(angle);
     }
     Bullet bullet{{peer.SoldierObject, team, definition.Damage, definition.Warhead},
-        start, direction, definition.Speed, definition.Range * 1.2f, vehicle, definition.Explosion};
+        start, direction, definition.Speed, definition.Range * 1.2f, vehicle, definition.Explosion, {}};
     if (definition.Speed >= InstantBulletSpeed) {
         Trace_Bullet(bullet, start + direction * definition.Range);
     } else if (Bullets.size() < MaxActiveBullets) {
+        if (definition.Homing) {
+            bullet.Homing = Acquire_Homing_Target(bullet, *definition.Homing, peer.Target);
+        }
         Bullets.push_back(bullet);
+    }
+}
+
+HeadlessPlayerSession::HomingFlight HeadlessPlayerSession::Acquire_Homing_Target(const Bullet &bullet,
+    const HeadlessHomingDefinition &definition, const Vector3 &target) const
+{
+    HomingFlight homing{definition, target};
+    const auto aim = target - bullet.Position;
+    const float distance = aim.Length();
+    if (distance < 0.001f) {
+        return homing;
+    }
+    const auto end = target + (HomingAimTolerance / distance) * aim;
+    const LineSegClass ray(bullet.Position, end);
+    const auto terrain = Simulation.Map_Collision().Cast_Ray(bullet.Position, end, COLLISION_TYPE_PROJECTILE);
+    if (terrain && terrain->StartsInside) {
+        return homing;
+    }
+    const float terrain_fraction = terrain ? terrain->Fraction : 1.0f;
+    const auto soldier = Cast_Soldiers(ray, bullet.Attack.ShooterObject, terrain_fraction);
+    const auto vehicle = Cast_Vehicles(ray, soldier ? soldier->Fraction : terrain_fraction, bullet.FiringVehicle);
+    if (vehicle) {
+        homing.TargetVehicle = vehicle->Index;
+        homing.TargetObject = Vehicles[vehicle->Index].ObjectId;
+    } else if (soldier) {
+        homing.TargetPeer = soldier->PeerId;
+        homing.TargetObject = Peers.at(soldier->PeerId).SoldierObject;
+    }
+    if (vehicle || soldier || terrain) {
+        ray.Compute_Point(vehicle ? vehicle->Fraction : (soldier ? soldier->Fraction : terrain_fraction), &homing.Target);
+    }
+    return homing;
+}
+
+void HeadlessPlayerSession::Steer_Bullet(Bullet &bullet, float seconds)
+{
+    auto &homing = *bullet.Homing;
+    if (homing.TargetVehicle && Vehicles[*homing.TargetVehicle].ObjectId == homing.TargetObject) {
+        homing.Target = Simulation.Vehicle_State(*homing.TargetVehicle).Transform.Get_Translation();
+    } else if (homing.TargetPeer != 0) {
+        const auto found = Peers.find(homing.TargetPeer);
+        if (found != Peers.end() && found->second.SoldierObject == homing.TargetObject && found->second.Health > 0) {
+            const auto &peer = found->second;
+            homing.Target = peer.Vehicle ? Simulation.Vehicle_State(*peer.Vehicle).Transform.Get_Translation() :
+                Simulation.Find_Soldier(found->first)->Position + Vector3(0, 0, peer.BullseyeHeight);
+        }
+    }
+
+    auto desired = homing.Target - bullet.Position;
+    if (homing.Definition.RandomScale > 0) {
+        homing.ErrorRemaining -= seconds;
+        if (homing.ErrorRemaining <= 0) {
+            homing.ErrorRemaining = std::uniform_real_distribution<float>(0.1f, 0.4f)(SpreadRandom);
+            const float spread = homing.Definition.RandomScale * desired.Length() * 0.5f;
+            std::uniform_real_distribution<float> horizontal(-spread, spread), vertical(0, spread);
+            const float x = horizontal(SpreadRandom);
+            const float y = horizontal(SpreadRandom);
+            homing.Error.Set(x, y, vertical(SpreadRandom));
+        }
+        desired += homing.Error;
+    }
+    if (desired.Length2() < 0.000001f) {
+        return;
+    }
+    desired.Normalize();
+    auto axis = Vector3::Cross_Product(bullet.Direction, desired);
+    const float sine = axis.Length();
+    if (sine > 0.000001f) {
+        axis /= sine;
+        const float turn = std::min(std::atan2(sine, Vector3::Dot_Product(bullet.Direction, desired)),
+            homing.Definition.TurnRate * seconds);
+        bullet.Direction = Matrix3D(axis, turn).Rotate_Vector(bullet.Direction);
+        bullet.Direction.Normalize();
+    }
+}
+
+void HeadlessPlayerSession::Detonate_Bullet(const Bullet &bullet, const Vector3 &position, int victim,
+    const std::vector<int> &ejected_soldiers)
+{
+    if (bullet.Explosion > 0) {
+        const auto &blast = Explosions->at(bullet.Explosion);
+        Send_Explosion(blast.Id, position, bullet.Attack.ShooterObject);
+        Apply_Blast(blast, position, bullet.Attack.ShooterObject, bullet.Attack.Team, victim, ejected_soldiers);
     }
 }
 
@@ -811,13 +900,11 @@ bool HeadlessPlayerSession::Trace_Bullet(const Bullet &bullet, const Vector3 &en
     const auto prior_wrecks = VehicleExplosions.size();
     const auto impact = [&](float fraction, int victim = 0) {
         if (bullet.Explosion > 0) {
-            const auto &blast = Explosions->at(bullet.Explosion);
             Vector3 position;
             ray.Compute_Point(fraction, &position);
-            Send_Explosion(blast.Id, position, bullet.Attack.ShooterObject);
             const auto ejected = VehicleExplosions.size() > prior_wrecks ?
                 VehicleExplosions[prior_wrecks].EjectedSoldiers : std::vector<int>{};
-            Apply_Blast(blast, position, bullet.Attack.ShooterObject, bullet.Attack.Team, victim, ejected);
+            Detonate_Bullet(bullet, position, victim, ejected);
         }
         return true;
     };
@@ -847,7 +934,7 @@ bool HeadlessPlayerSession::Trace_Bullet(const Bullet &bullet, const Vector3 &en
         if (const auto owner = collision.Building_For_Object(terrain->ObjectIndex)) {
             Apply_Building_Damage(*owner, collision.Level().Static_Objects()[terrain->ObjectIndex].MCT, bullet.Attack);
         }
-        return impact(terrain->Fraction);
+        return bullet.Homing && !bullet.Homing->Definition.ExplodeOnTerrain ? true : impact(terrain->Fraction);
     }
     return false;
 }
@@ -1066,12 +1153,18 @@ void HeadlessPlayerSession::Advance_Bullets(float seconds)
 {
     Bullets.erase(std::remove_if(Bullets.begin(), Bullets.end(), [&](Bullet &bullet) {
         const float travel = std::min(bullet.RemainingTravel, seconds * bullet.Speed);
+        if (bullet.Homing) {
+            Steer_Bullet(bullet, travel / bullet.Speed);
+        }
         const auto end = bullet.Position + bullet.Direction * travel;
         if (Trace_Bullet(bullet, end)) {
             return true;
         }
         bullet.Position = end;
         bullet.RemainingTravel -= travel;
+        if (bullet.RemainingTravel <= 0 && bullet.Homing && bullet.Homing->Definition.ExplodeOnExpiry) {
+            Detonate_Bullet(bullet, end);
+        }
         return bullet.RemainingTravel <= 0;
     }), Bullets.end());
 }

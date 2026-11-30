@@ -485,11 +485,13 @@ std::string Definitions(bool with_repair_weapon = false, bool with_vehicle_weapo
             Chunk(0x11051106, Micro(1, sint32{8}) + Micro(2, entry_zone), false) +
             Chunk(0x11051106, Micro(1, sint32{9}) + Micro(4, exit_transform), false)));
     };
-    const auto vehicle_ammo = [](sint32 id, sint32 explosion) {
+    const auto vehicle_ammo = [](sint32 id, bool guided) {
+        const auto guidance = guided ? Micro(18, 8.0f) + Micro(19, uint8{1}) + Micro(20, uint8{1}) +
+            Micro(21, uint8{1}) + Micro(24, sint32{643}) : "";
         return Chunk(CHUNKID_AMMO_DEF, Chunk(0x00100101,
             Chunk(1206091430, Chunk(0x100, Micro(1, id), false)) +
-            Chunk(1206091429, Micro(3, sint32{0}) + Micro(4, 20.0f) + Micro(5, 30.0f) + Micro(6, 400.0f) +
-                Micro(24, explosion) + Micro(31, sint32{1}) + Micro(48, 2.0f), false)));
+            Chunk(1206091429, Micro(3, sint32{0}) + Micro(4, 20.0f) + Micro(5, 30.0f) +
+                Micro(6, guided ? 10.0f : 400.0f) + guidance + Micro(31, sint32{1}) + Micro(48, 2.0f), false)));
     };
     return Chunk(CHUNKID_SAVELOAD_DEFMGR, Chunk(0x101,
         definition(100, PLAYERTYPE_NOD) + definition(200, PLAYERTYPE_GDI) + vehicle(310, 0) + vehicle(311, 3) +
@@ -504,7 +506,7 @@ std::string Definitions(bool with_repair_weapon = false, bool with_vehicle_weapo
         thrown_charge + charge_physics + charge_ammo + remote_ammo + proximity_ammo + charge_explosion +
         weapon(626, -1, -1, 4, 3, 648, 648) + repair_powerup + repair_ammo + disarm_ammo + disarm_effect +
         wreck_explosion + (with_vehicle_weapon ?
-            weapon(602, 2, 4, 3, 1, 652, 653) + vehicle_ammo(652, 0) + vehicle_ammo(653, 643) : "")));
+            weapon(602, 2, 4, 3, 1, 652, 653) + vehicle_ammo(652, false) + vehicle_ammo(653, true) : "")));
 }
 
 struct ArchiveEntry {
@@ -2569,6 +2571,9 @@ void Check_Vehicle_Weapons(const HeadlessCollision &collision, const HeadlessJoi
     const auto &weapon = data.VehicleWeapons.at(310);
     Check(weapon.ClipRounds == 2 && weapon.ReserveRounds == 4 && weapon.PrimaryFire && weapon.SecondaryFire &&
         weapon.SecondaryFire->Bullet->Explosion == 643, "Vehicle weapon loadout did not use the original presets");
+    const auto &homing = weapon.SecondaryFire->Bullet->Homing;
+    Check(homing && homing->TurnRate == 8 && homing->ExplodeOnTerrain && homing->ExplodeOnExpiry,
+        "Vehicle rocket did not load its homing and detonation settings");
     const std::vector<HeadlessMap> maps{{"C&C_Test.mix", collision, data}};
     HeadlessJoinOptions options;
     options.Owner = u"FixtureHost";
@@ -2614,15 +2619,18 @@ void Check_Vehicle_Weapons(const HeadlessCollision &collision, const HeadlessJoi
     const int driver = FirstJoinClient.Soldiers.at(1);
     const int target = FirstJoinClient.Soldiers.at(2);
     const int vehicle = FirstJoinClient.VehicleDriver.begin()->first;
-    const auto controls = [&](cConnection &client, int soldier, bool create, ULONG buttons, ULONG triggers) {
+    const auto controls = [&](cConnection &client, int soldier, bool create, ULONG buttons, ULONG triggers,
+                              bool wait_for_shot = true, ULONG strafe = 128, Vector3 aim = {2.9f, 0, 1.3f}) {
         const int peer = client.Get_Local_Id();
         const int before = received;
         cPacket packet;
         Write_Movement(packet, FirstControlObject + (peer - 1) * 100000, create ? peer : 0,
-            soldier, {2.9f, 0, 1.3f}, 21.0f, 8, buttons, triggers, false);
+            soldier, aim, 21.0f, 8, buttons, triggers, false, 128, false, 128, strafe);
         client.Send_Packet_To_Individual(packet, SERVER_RHOST_ID, create ? SEND_RELIABLE : SEND_UNRELIABLE);
         pump([&] { return received > before; });
-        advance();
+        if (wait_for_shot) {
+            advance();
+        }
     };
     constexpr ULONG action = 1u << ControlClass::BOOLEAN_ACTION;
     constexpr ULONG toggle_gunner = 1u << ControlClass::BOOLEAN_VEHICLE_TOGGLE_GUNNER;
@@ -2658,6 +2666,26 @@ void Check_Vehicle_Weapons(const HeadlessCollision &collision, const HeadlessJoi
     controls(driver_client, driver, false, 0, 2);
     pump([&] { return state(2, 38, true) && !SecondJoinClient.ExplosionOwners.empty(); });
     Check(SecondJoinClient.ExplosionOwners == std::vector<int>{driver}, "Vehicle shell did not credit the active gunner");
+
+    controls(driver_client, driver, false, 0, 2, false);
+    session.Advance(20ms);
+    Check(session.Take_Combat_Hits().empty(), "The rocket dealt damage before travelling to the target");
+    controls(target_client, target, true, 0, 0, false, 255);
+    for (int step = 0; step < 30; ++step) {
+        session.Advance(20ms);
+    }
+    pump([&] { return state(1, 5, true) && SecondJoinClient.ExplosionOwners.size() == 2; });
+    Check(SecondJoinClient.ExplosionPositions.back().Y > 2.55f &&
+        SecondJoinClient.ExplosionOwners.back() == driver, "Rocket did not follow the target out of its launch line");
+
+    advance();
+    controls(driver_client, driver, false, 0, 2, false, 128, {15, 0, 15});
+    for (int step = 0; step < 40; ++step) {
+        session.Advance(100ms);
+    }
+    pump([&] { return FirstJoinClient.ExplosionOwners.size() == 3 && SecondJoinClient.ExplosionOwners.size() == 3; });
+    Check(SecondJoinClient.ExplosionPositions.back().Z > 5 && SecondJoinClient.ExplosionOwners.back() == driver,
+        "A missed rocket did not detonate at the end of its flight");
 }
 
 void Check_Map_Rotation(const HeadlessCollision &collision, const HeadlessCollision &next_collision, bool loop)

@@ -35,6 +35,7 @@ public:
 
     struct VehicleWeaponMount {
         std::array<std::optional<Matrix3D>, 4> Muzzles;
+        std::array<bool, 4> RotatesWithTurret{};
         std::optional<Vector3> Turret;
         std::vector<Vector3> Seats;
     };

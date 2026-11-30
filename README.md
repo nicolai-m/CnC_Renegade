@@ -201,11 +201,15 @@ disconnects descends with its engine off.
 Mobile vehicles load their weapons and starting ammunition from the original
 presets. The driver fires when seat two is empty and can reclaim the weapon
 using the original gunner toggle. Otherwise, the occupant of seat two fires.
-The server tracks ammunition and reloads and resolves straight, single-projectile
-rounds against map geometry, vehicles and soldiers, including explosive impacts.
-Clients receive the active gunner's aim, trigger state and the vehicle's remaining
-ammunition. Guided rounds, multi-projectile modes and the original turret
-traverse limits and animation still need to be ported.
+The server tracks ammunition and reloads and resolves single-projectile rounds
+against map geometry, vehicles and soldiers, including explosive impacts.
+Guided rounds use the original launch pivots and ammunition turn rates. At
+launch, the server checks the line from the muzzle to the gunner's aim point.
+The rocket follows a soldier or vehicle it acquires and otherwise steers toward
+the selected point. Ammunition presets control detonation on terrain and at the
+end of flight. Clients receive the active gunner's aim, trigger state and the
+vehicle's remaining ammunition. Burst and multi-projectile modes and the
+original turret traverse limits and animation still need to be ported.
 
 Infantry weapons and nearby C4 explosions damage placed ground vehicles and
 VTOL aircraft according to the vehicle's saved armor. Repair guns restore
@@ -271,10 +275,11 @@ occupant ejection, explosion damage, and removal for late joiners. It also
 checks C4 attachment and detonation on a moving vehicle and silent removal
 when the host is destroyed.
 The vehicle weapons fixture checks driver and gunner control, the driver
-override, ammunition across reloads and late joins, direct hits and explosive
-secondary hits. Two original EA 1.038 clients also received the same damage
-updates when the Nod Buggy and GDI Humvee fired in the open and the GDI Orca
-fired its secondary machine gun while hovering on `C&C_Walls_Flying.mix`.
+override, ammunition across reloads and late joins, direct hits, homing on a
+moving target, and detonation at the end of flight. Two original EA 1.038
+clients received the same damage updates when the Nod Buggy and GDI Humvee
+fired in the open and the GDI Orca fired its rockets and secondary machine gun
+while hovering on `C&C_Walls_Flying.mix`.
 
 On Linux arm64 and with the Linux amd64 build running under QEMU, graphical EA
 1.038 Windows clients loaded `C&C_Field.mix`, spawned and displayed another
