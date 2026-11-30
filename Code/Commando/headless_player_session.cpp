@@ -183,7 +183,7 @@ void HeadlessPlayerSession::Set_Player_Loading(int peer_id, bool loading)
         peer.Ready = !loading;
         Simulation.Set_Soldier_Solid(peer_id, !loading && peer.Health > 0);
         if (loading) {
-            Release_Driver(peer);
+            Release_Occupant(peer_id, peer);
             peer.MoveAxes.Set(0, 0);
             peer.InputRemaining = {};
             peer.FireControls = 0;
@@ -210,7 +210,7 @@ void HeadlessPlayerSession::Clear_Soldier(Peer &peer)
 void HeadlessPlayerSession::Remove_Soldier(int peer_id)
 {
     if (const auto peer = Peers.find(peer_id); peer != Peers.end()) {
-        Release_Driver(peer->second);
+        Release_Occupant(peer_id, peer->second);
         Clear_Soldier(peer->second);
     }
     Simulation.Remove_Soldier(peer_id);
@@ -313,7 +313,7 @@ void HeadlessPlayerSession::End_Combat()
     Charges.clear();
     Bullets.clear();
     for (auto &[id, peer] : Peers) {
-        Release_Driver(peer);
+        Release_Occupant(id, peer);
         if (peer.DefenseChanged) {
             Publish_Player(id, peer);
         }
@@ -446,11 +446,14 @@ bool HeadlessPlayerSession::Read_Control(cPacket &packet, int peer_id, Peer &pee
         return true;
     }
     if (peer.Vehicle) {
-        Simulation.Set_Vehicle_Input(*peer.Vehicle, Vector3(analog[ControlClass::ANALOG_MOVE_FORWARD],
-            analog[ControlClass::ANALOG_MOVE_LEFT], analog[ControlClass::ANALOG_MOVE_UP]),
-            analog[ControlClass::ANALOG_TURN_LEFT]);
-        peer.Target = Simulation.Vehicle_State(*peer.Vehicle).Transform.Get_Translation() + relative_target;
-        peer.InputRemaining = InputTimeout;
+        const auto &vehicle = Simulation.Vehicle_State(*peer.Vehicle);
+        if (vehicle.Driver() == peer_id) {
+            Simulation.Set_Vehicle_Input(*peer.Vehicle, Vector3(analog[ControlClass::ANALOG_MOVE_FORWARD],
+                analog[ControlClass::ANALOG_MOVE_LEFT], analog[ControlClass::ANALOG_MOVE_UP]),
+                analog[ControlClass::ANALOG_TURN_LEFT]);
+            peer.InputRemaining = InputTimeout;
+        }
+        peer.Target = vehicle.Transform.Get_Translation() + relative_target;
         return true;
     }
     Vector2 forward(relative_target.X, relative_target.Y);
@@ -490,7 +493,7 @@ bool HeadlessPlayerSession::Read_Control(cPacket &packet, int peer_id, Peer &pee
 bool HeadlessPlayerSession::Use_Vehicle(int peer_id, Peer &peer)
 {
     if (peer.Vehicle) {
-        return Release_Driver(peer, true);
+        return Release_Occupant(peer_id, peer, VehicleExit::Requested);
     }
 
     const auto &collision = Simulation.Map_Collision();
@@ -503,8 +506,12 @@ bool HeadlessPlayerSession::Use_Vehicle(int peer_id, Peer &peer)
         auto &vehicle = Vehicles[index];
         const auto &definition = definitions[index];
         const auto &state = Simulation.Vehicle_State(index);
-        if (vehicle.ObjectId == 0 || definition.Seats == 0 || state.Driver != 0 ||
-            definition.Entrances.empty() || definition.Exits.empty()) {
+        if (vehicle.ObjectId == 0 || definition.Entrances.empty() || definition.Exits.empty()) {
+            continue;
+        }
+        const auto seat = std::find(state.Seats.begin(), state.Seats.end(), 0);
+        if (seat == state.Seats.end() || (vehicle.PlayerType != soldier.PlayerType &&
+            std::any_of(state.Seats.begin(), state.Seats.end(), [](int occupant) { return occupant != 0; }))) {
             continue;
         }
         Vector3 local;
@@ -519,7 +526,7 @@ bool HeadlessPlayerSession::Use_Vehicle(int peer_id, Peer &peer)
         if (!in_zone || collision.Cast_Ray(position, soldier.Position, COLLISION_TYPE_PHYSICAL)) {
             continue;
         }
-        const auto exit = Simulation.Find_Vehicle_Exit(index);
+        const auto exit = Simulation.Find_Vehicle_Exit(index, false);
         if (!exit) {
             continue;
         }
@@ -533,31 +540,36 @@ bool HeadlessPlayerSession::Use_Vehicle(int peer_id, Peer &peer)
         vehicle.PlayerType = soldier.PlayerType;
         vehicle.PublishAircraftLanding = false;
         peer.Target = position + state.Transform.Get_X_Vector();
-        Simulation.Set_Vehicle_Driver(index, peer_id, position);
+        Simulation.Set_Vehicle_Seat(index, seat - state.Seats.begin(), peer_id, position);
         Broadcast_Vehicle(index, NetworkObjectClass::BIT_RARE);
         return true;
     }
     return false;
 }
 
-bool HeadlessPlayerSession::Release_Driver(Peer &peer, bool require_exit, bool destroyed)
+bool HeadlessPlayerSession::Release_Occupant(int peer_id, Peer &peer, VehicleExit reason)
 {
     if (!peer.Vehicle) {
         return false;
     }
     const auto index = *peer.Vehicle;
-    const auto exit = Simulation.Find_Vehicle_Exit(index);
-    if (require_exit && !exit) {
+    const auto &seats = Simulation.Vehicle_State(index).Seats;
+    const auto seat = static_cast<std::size_t>(std::find(seats.begin(), seats.end(), peer_id) - seats.begin());
+    const bool destroyed = reason == VehicleExit::Destroyed;
+    const auto exit = destroyed ? std::nullopt : Simulation.Find_Vehicle_Exit(index);
+    if (reason == VehicleExit::Requested && !exit) {
         return false;
     }
-    const auto feet = exit ? *exit : destroyed ? Simulation.Find_Wreck_Exit(index) : peer.VehicleExit;
-    Vehicles[index].PlayerType = PLAYERTYPE_NEUTRAL;
+    const auto feet = destroyed ? Simulation.Find_Wreck_Exit(index, seat) : exit.value_or(peer.VehicleExit);
     peer.Vehicle.reset();
     peer.InputRemaining = {};
     peer.Target = feet + Vector3(peer.Forward.X, peer.Forward.Y, SoldierEyeHeight);
-    Simulation.Set_Vehicle_Driver(index, 0, feet, !destroyed || exit.has_value());
+    Simulation.Set_Vehicle_Seat(index, seat, 0, feet, !destroyed);
+    if (std::none_of(seats.begin(), seats.end(), [](int occupant) { return occupant != 0; })) {
+        Vehicles[index].PlayerType = PLAYERTYPE_NEUTRAL;
+    }
     if (destroyed) {
-        // The client ejects the driver when deleting the vehicle. Publish the resulting soldier pose reliably.
+        // The client ejects the occupant when deleting the vehicle. Publish the resulting soldier pose reliably.
         peer.DefenseChanged = true;
         return true;
     }
@@ -865,15 +877,18 @@ void HeadlessPlayerSession::Apply_Vehicle_Damage(std::size_t index, const Offens
     }
 
     const auto &state = Simulation.Vehicle_State(index);
-    const auto driver = Peers.find(state.Driver);
-    const int ejected = driver == Peers.end() ? 0 : driver->second.SoldierObject;
+    Simulation.Deactivate_Vehicle(index);
+    std::vector<int> ejected;
+    for (const int occupant : state.Seats) {
+        if (occupant != 0) {
+            auto &peer = Peers.at(occupant);
+            ejected.push_back(peer.SoldierObject);
+            Release_Occupant(occupant, peer, VehicleExit::Destroyed);
+        }
+    }
     if (def.KilledExplosion > 0) {
         VehicleExplosions.push_back({def.KilledExplosion, state.Transform.Get_Translation(), attack.ShooterObject,
-            attack.Team, ejected});
-    }
-    Simulation.Deactivate_Vehicle(index);
-    if (driver != Peers.end()) {
-        Release_Driver(driver->second, false, true);
+            attack.Team, std::move(ejected)});
     }
     Send_Map_Object_Deletion(std::exchange(vehicle.ObjectId, 0));
 }
@@ -1172,7 +1187,7 @@ void HeadlessPlayerSession::Detonate_Charge(const Charge &charge)
 }
 
 void HeadlessPlayerSession::Apply_Blast(const HeadlessExplosionDefinition &blast, const Vector3 &position, int owner,
-    int team, int forced_victim, int ejected_soldier)
+    int team, int forced_victim, const std::vector<int> &ejected_soldiers)
 {
     if (blast.Radius <= 0 || !std::isfinite(blast.Radius) || !std::isfinite(blast.Damage)) {
         return;
@@ -1191,7 +1206,8 @@ void HeadlessPlayerSession::Apply_Blast(const HeadlessExplosionDefinition &blast
         return damage;
     };
     for (auto &[id, peer] : Peers) {
-        if (!peer.Ready || peer.Health <= 0 || peer.Vehicle || peer.SoldierObject == ejected_soldier) {
+        if (!peer.Ready || peer.Health <= 0 || peer.Vehicle ||
+            std::find(ejected_soldiers.begin(), ejected_soldiers.end(), peer.SoldierObject) != ejected_soldiers.end()) {
             continue;
         }
         const auto &soldier = *Simulation.Find_Soldier(id);
@@ -1217,10 +1233,10 @@ void HeadlessPlayerSession::Detonate_Destroyed_Vehicles()
 {
     // A blast can destroy more vehicles. Process those explosions without recursive damage calls.
     for (std::size_t index = 0; index < VehicleExplosions.size(); ++index) {
-        const auto event = VehicleExplosions[index];
+        const auto event = std::move(VehicleExplosions[index]);
         Send_Explosion(event.Definition, event.Position, event.ShooterObject);
         if (const auto blast = Explosions->find(event.Definition); blast != Explosions->end()) {
-            Apply_Blast(blast->second, event.Position, event.ShooterObject, event.Team, 0, event.EjectedSoldier);
+            Apply_Blast(blast->second, event.Position, event.ShooterObject, event.Team, 0, event.EjectedSoldiers);
         }
     }
     VehicleExplosions.clear();
@@ -1343,10 +1359,10 @@ void HeadlessPlayerSession::Advance(HeadlessSimulation::Clock::duration elapsed)
             if (peer.InputRemaining == Duration::zero()) {
                 peer.MoveAxes.Set(0, 0);
                 peer.FireControls = 0;
-                if (peer.Vehicle) {
-                    Simulation.Set_Vehicle_Input(*peer.Vehicle, Vector3(0, 0, 0));
-                } else {
+                if (!peer.Vehicle) {
                     Simulation.Set_Move_Input(id, peer.MoveAxes);
+                } else if (Simulation.Vehicle_State(*peer.Vehicle).Driver() == id) {
+                    Simulation.Set_Vehicle_Input(*peer.Vehicle, Vector3(0, 0, 0));
                 }
             }
         }
@@ -1367,7 +1383,7 @@ void HeadlessPlayerSession::Advance(HeadlessSimulation::Clock::duration elapsed)
             if (std::exchange(vehicle.DefenseChanged, false)) {
                 Broadcast_Vehicle(index, NetworkObjectClass::BIT_OCCASIONAL);
             }
-            if (state.Driver != 0 || state.Falling) {
+            if (state.Driver() != 0 || state.Falling) {
                 Broadcast_Vehicle(index, NetworkObjectClass::BIT_FREQUENT);
             } else if (std::exchange(vehicle.PublishAircraftLanding, false)) {
                 // Finish the unreliable motion stream as well as reliably publishing the parked pose.
@@ -1421,7 +1437,7 @@ void HeadlessPlayerSession::Send_Vehicle(std::size_t index, int recipient, BYTE 
         packet.Add(ServerControlOwner);
         packet.Add(0); // VehicleGameObj lock owner.
     }
-    const auto *driver = state.Driver != 0 ? &Peers.at(state.Driver) : nullptr;
+    const auto *driver = state.Driver() != 0 ? &Peers.at(state.Driver()) : nullptr;
     if ((dirty & NetworkObjectClass::BIT_RARE) == NetworkObjectClass::BIT_RARE) {
         packet.Add_Terminated_String(definition.Model.c_str(), true);
         packet.Add_Terminated_String("", true); // Animation.
@@ -1433,8 +1449,8 @@ void HeadlessPlayerSession::Send_Vehicle(std::size_t index, int recipient, BYTE 
         packet.Add(vehicle.PlayerType);
         packet.Add(false); // HUD poke indicator.
         packet.Add(false); // Hidden.
-        for (int seat = 0; seat < definition.Seats; ++seat) {
-            packet.Add(seat == 0 && driver ? driver->SoldierObject : -1);
+        for (const int occupant : state.Seats) {
+            packet.Add(occupant != 0 ? Peers.at(occupant).SoldierObject : -1);
         }
         packet.Add(false); // Vehicle delivered by a factory.
     }
@@ -1533,7 +1549,11 @@ void HeadlessPlayerSession::Write_Frequent(cPacket &packet, int peer_id, const P
     packet.Add(peer.Vehicle.has_value());
     if (peer.Vehicle) {
         const auto &vehicle = Simulation.Vehicle_State(*peer.Vehicle);
-        Write_Smart_Frequent(packet, peer.Target, 0, vehicle.Input, vehicle.Steering);
+        if (vehicle.Driver() == peer_id) {
+            Write_Smart_Frequent(packet, peer.Target, 0, vehicle.Input, vehicle.Steering);
+        } else {
+            Write_Smart_Frequent(packet, peer.Target, 0, Vector3(0, 0, 0));
+        }
         return;
     }
     packet.Add(peer.WeaponSlot != 0);

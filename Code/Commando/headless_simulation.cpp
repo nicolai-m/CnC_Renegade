@@ -80,7 +80,7 @@ HeadlessSimulation::HeadlessSimulation(const HeadlessCollision &collision) : Col
 {
     Vehicles.reserve(collision.Level().Vehicles().size());
     for (const auto &vehicle : collision.Level().Vehicles()) {
-        Vehicles.push_back({{vehicle.Transform}, 0, false, vehicle.Health > 0});
+        Vehicles.push_back({{vehicle.Transform, std::vector<int>(vehicle.Seats)}, 0, false, vehicle.Health > 0});
     }
 }
 
@@ -139,18 +139,22 @@ void HeadlessSimulation::Set_Soldier_Solid(int player_id, bool solid)
     }
 }
 
-void HeadlessSimulation::Set_Vehicle_Driver(std::size_t index, int player_id, const Vector3 &position, bool grounded_exit)
+void HeadlessSimulation::Set_Vehicle_Seat(std::size_t index, std::size_t seat, int player_id, const Vector3 &position,
+    bool grounded_exit)
 {
     auto &vehicle = Vehicles[index];
     const bool seated = player_id != 0;
-    auto &soldier = Soldiers.at(seated ? player_id : vehicle.State.Driver);
+    auto &soldier = Soldiers.at(seated ? player_id : vehicle.State.Seats[seat]);
     soldier.State.Position = position;
     soldier.State.Velocity.Set(0, 0, 0);
     soldier.State.Grounded = !seated && grounded_exit;
     soldier.MoveInput.Set(0, 0);
     soldier.VerticalSpeed = 0;
     soldier.Seated = seated;
-    vehicle.State.Driver = player_id;
+    vehicle.State.Seats[seat] = player_id;
+    if (seat != 0) {
+        return;
+    }
     vehicle.State.Input.Set(0, 0, 0);
     vehicle.State.Steering = 0;
     vehicle.State.Velocity.Set(0, 0, 0);
@@ -223,7 +227,21 @@ CastResultStruct HeadlessSimulation::Sweep_Solid(const OBBoxClass &box, const Ve
     return contact;
 }
 
-std::optional<Vector3> HeadlessSimulation::Find_Vehicle_Exit(std::size_t index) const
+bool HeadlessSimulation::Exit_Blocked_By_Infantry(const AABoxClass &bounds) const
+{
+    const auto hull = Oriented(bounds);
+    return std::any_of(Soldiers.begin(), Soldiers.end(), [&](const auto &entry) {
+        const auto &soldier = entry.second;
+        if (!soldier.Solid || soldier.Seated) {
+            return false;
+        }
+        CastResultStruct overlap;
+        CollisionMath::Collide(hull, Still, Soldier_Bounds(soldier.State.Position), Still, &overlap);
+        return overlap.StartBad;
+    });
+}
+
+std::optional<Vector3> HeadlessSimulation::Find_Vehicle_Exit(std::size_t index, bool check_infantry) const
 {
     const auto &collision = Collision.get();
     const auto &definition = collision.Level().Vehicles()[index];
@@ -238,26 +256,33 @@ std::optional<Vector3> HeadlessSimulation::Find_Vehicle_Exit(std::size_t index) 
     const Vector3 lift(0, 0, definition.Aircraft ? 1.25f : 0.5f);
     for (const auto &offset : definition.Exits) {
         const auto feet = Find_Stand_Position(pose * offset + lift, 2.0f);
-        if (feet && !Sweep_Actors(Oriented(Soldier_Bounds(*feet)), Still).StartBad &&
-            !collision.Cast_Ray(pose.Get_Translation() + eye, *feet + eye, COLLISION_TYPE_PHYSICAL)) {
-            return feet;
+        if (feet) {
+            const auto bounds = Soldier_Bounds(*feet);
+            if (!Sweep_Actors(Oriented(bounds), Still).StartBad && (!check_infantry || !Exit_Blocked_By_Infantry(bounds)) &&
+                !collision.Cast_Ray(pose.Get_Translation() + eye, *feet + eye, COLLISION_TYPE_PHYSICAL)) {
+                return feet;
+            }
         }
     }
     return std::nullopt;
 }
 
-Vector3 HeadlessSimulation::Find_Wreck_Exit(std::size_t index) const
+Vector3 HeadlessSimulation::Find_Wreck_Exit(std::size_t index, std::size_t seat) const
 {
     const auto origin = Vehicles[index].State.Transform.Get_Translation();
-    const Vector3 offsets[] = {{-0.33f, -0.33f, 0}, {-0.33f, 0.33f, 0},
-        {0.33f, -0.33f, 0}, {0.33f, 0.33f, 0}, {0, 0, 0.5f}};
-    for (const auto &offset : offsets) {
-        const auto feet = origin + offset;
-        if (!Sweep_Solid(Oriented(Soldier_Bounds(feet)), Still, COLLISION_TYPE_PHYSICAL).StartBad) {
-            return feet;
+    const Vector3 offsets[] = {{-1, -1, 0}, {-1, 1, 0}, {1, -1, 0}, {1, 1, 0}};
+    for (float width : {0.33f, 0.99f, 1.65f}) {
+        for (std::size_t attempt = 0; attempt < std::size(offsets); ++attempt) {
+            const auto feet = origin + width * offsets[(seat + attempt) % std::size(offsets)];
+            const auto bounds = Soldier_Bounds(feet);
+            if (!Sweep_Solid(Oriented(bounds), Still, COLLISION_TYPE_PHYSICAL).StartBad &&
+                !Exit_Blocked_By_Infantry(bounds)) {
+                return feet;
+            }
         }
     }
-    return origin;
+    const auto raised = origin + Vector3(0, 0, 0.5f);
+    return Sweep_Solid(Oriented(Soldier_Bounds(raised)), Still, COLLISION_TYPE_PHYSICAL).StartBad ? origin : raised;
 }
 
 std::optional<Matrix3D> HeadlessSimulation::Find_Vehicle_Ground(std::size_t index, Matrix3D pose, float drop) const
@@ -272,7 +297,7 @@ std::optional<Matrix3D> HeadlessSimulation::Find_Vehicle_Ground(std::size_t inde
 
 void HeadlessSimulation::Tick_Aircraft(std::size_t index, Vehicle &aircraft)
 {
-    const bool piloted = aircraft.Driver != 0;
+    const bool piloted = aircraft.Driver() != 0;
     if (!piloted && !aircraft.Falling) {
         return;
     }
@@ -336,9 +361,7 @@ void HeadlessSimulation::Tick_Aircraft(std::size_t index, Vehicle &aircraft)
     aircraft.Velocity = (pose.Get_Translation() - origin) / TickSeconds;
     aircraft.YawRate = turn / TickSeconds;
     aircraft.Falling = !piloted && !landed && aircraft.Velocity.Z < -MinMove;
-    if (piloted) {
-        Soldiers.at(aircraft.Driver).State.Position = pose.Get_Translation();
-    } else if (!aircraft.Falling) {
+    if (!piloted && !aircraft.Falling) {
         aircraft.Velocity.Set(0, 0, 0);
     }
 }
@@ -354,11 +377,10 @@ void HeadlessSimulation::Tick_Vehicle(std::size_t index, VehicleActor &actor)
     }
     vehicle.Velocity.Set(0, 0, 0);
     vehicle.YawRate = 0;
-    if (vehicle.Driver == 0 || (vehicle.Input.X == 0 && vehicle.Steering == 0 && actor.Speed == 0)) {
+    if (vehicle.Driver() == 0 || (vehicle.Input.X == 0 && vehicle.Steering == 0 && actor.Speed == 0)) {
         return;
     }
 
-    auto &soldier = Soldiers.at(vehicle.Driver).State;
     const bool tracked = definition.Tracked;
     if (!actor.Settled) {
         auto ground = Find_Vehicle_Ground(index, vehicle.Transform, VehicleGroundDrop);
@@ -372,7 +394,6 @@ void HeadlessSimulation::Tick_Vehicle(std::size_t index, VehicleActor &actor)
             return;
         }
         vehicle.Transform = *ground;
-        soldier.Position = ground->Get_Translation();
         actor.Settled = true;
     }
 
@@ -430,7 +451,6 @@ void HeadlessSimulation::Tick_Vehicle(std::size_t index, VehicleActor &actor)
         return;
     }
     vehicle.Transform = *ground;
-    soldier.Position = ground->Get_Translation();
     vehicle.Velocity = motion / TickSeconds;
     vehicle.YawRate = turn / TickSeconds;
 }
@@ -484,7 +504,13 @@ void HeadlessSimulation::Tick()
 {
     for (std::size_t index = 0; index < Vehicles.size(); ++index) {
         if (Vehicles[index].Active) {
-            Tick_Vehicle(index, Vehicles[index]);
+            auto &vehicle = Vehicles[index];
+            Tick_Vehicle(index, vehicle);
+            for (int occupant : vehicle.State.Seats) {
+                if (occupant != 0) {
+                    Soldiers.at(occupant).State.Position = vehicle.State.Transform.Get_Translation();
+                }
+            }
         }
     }
     for (auto &entry : Soldiers) {

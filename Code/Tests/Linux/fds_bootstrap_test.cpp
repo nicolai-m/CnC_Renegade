@@ -862,6 +862,8 @@ struct Join_Client_State {
     std::map<int, Defense> BuildingVitals;
     std::map<int, bool> BuildingDestroyed;
     std::map<int, int> VehicleDriver;
+    std::map<int, int> VehiclePassenger;
+    std::map<int, int> VehicleTeam;
     std::map<int, Defense> VehicleVitals;
     struct VehicleFrame {
         Vector3 Position;
@@ -1163,13 +1165,20 @@ void Read_Vehicle(cPacket &packet, Join_Client_State &client, int object)
     const int team = Field<int>(packet);
     Check(!Field<bool>(packet) && !Field<bool>(packet), "Unexpected vehicle HUD or visibility flag");
     const int driver = Field<int>(packet);
-    Check((driver == -1 && team == PLAYERTYPE_NEUTRAL) ||
-        ((team == PLAYERTYPE_NOD || team == PLAYERTYPE_GDI) &&
-            std::any_of(client.Soldiers.begin(), client.Soldiers.end(), [=](const auto &soldier) {
-                return soldier.second == driver;
-            })), "Vehicle driver must refer to an introduced soldier");
+    const int passenger = Field<int>(packet);
+    const auto known = [&](int occupant) {
+        return occupant == -1 || std::any_of(client.Soldiers.begin(), client.Soldiers.end(), [=](const auto &soldier) {
+            return soldier.second == occupant;
+        });
+    };
+    Check((driver == -1 && passenger == -1 ? team == PLAYERTYPE_NEUTRAL :
+        (team == PLAYERTYPE_NOD || team == PLAYERTYPE_GDI)) &&
+        (driver == -1 || driver != passenger) && known(driver) && known(passenger),
+        "Vehicle seats must be unique and refer to introduced soldiers");
+    client.VehicleTeam[object] = team;
     client.VehicleDriver[object] = driver;
-    Check(Field<int>(packet) == -1 && !Field<bool>(packet), "Unexpected second occupant or delivery");
+    client.VehiclePassenger[object] = passenger;
+    Check(!Field<bool>(packet), "Unexpected vehicle delivery");
     Read_Vehicle_Defense(packet, client, object);
     Read_Vehicle_Frequent(packet, client, object);
     Check(client.VehicleFrames.at(object).Engine == (driver != -1), "Engine state disagrees with driver occupancy");
@@ -1279,12 +1288,15 @@ void Receive_Join_Packet(cPacket &packet, Join_Client_State &client)
         client.Deleted.insert(object);
         client.Charges.erase(object);
         client.VehicleDriver.erase(object);
+        client.VehiclePassenger.erase(object);
+        client.VehicleTeam.erase(object);
         client.VehicleVitals.erase(object);
         client.VehicleFrames.erase(object);
         client.SeatedSoldiers.erase(object);
-        Check(std::none_of(client.VehicleDriver.begin(), client.VehicleDriver.end(), [=](const auto &vehicle) {
-            return vehicle.second == object;
-        }), "Driver was deleted before its seat was cleared");
+        const auto still_seated = [=](const auto &vehicle) { return vehicle.second == object; };
+        Check(std::none_of(client.VehicleDriver.begin(), client.VehicleDriver.end(), still_seated) &&
+            std::none_of(client.VehiclePassenger.begin(), client.VehiclePassenger.end(), still_seated),
+            "An occupant was deleted before its seat was cleared");
         const auto old_soldier = std::find_if(client.Soldiers.begin(), client.Soldiers.end(), [object](const auto &entry) {
             return entry.second == object;
         });
@@ -1608,8 +1620,9 @@ void Check_Vehicle_Transport(const HeadlessCollision &collision, const HeadlessJ
     cConnection first;
     cConnection second;
     cConnection late;
+    cConnection full_vehicle_observer;
     const auto pump = [&](const auto &ready) {
-        Pump_Clients({&first, &second, &late}, [&] {
+        Pump_Clients({&first, &second, &late, &full_vehicle_observer}, [&] {
             server.Service_Read();
             server.Service_Send(true);
             return ready();
@@ -1725,6 +1738,7 @@ void Check_Vehicle_Transport(const HeadlessCollision &collision, const HeadlessJ
         "Vehicle hull did not stop at the static vehicle-only wall");
     Check((observer.Axes & 0x00ffff00u) == 0x00808000u, "Ground vehicle replicated strafe or lift");
     const auto at_wall = observer.Position;
+    const auto at_wall_yaw = observer.Yaw;
 
     Connect_Join_Client(late, u"Late", u"testpass", JoinKey, Receive_Late_Join);
     pump([&] { return LateJoinClient.OptionsTime.has_value(); });
@@ -1734,10 +1748,31 @@ void Check_Vehicle_Transport(const HeadlessCollision &collision, const HeadlessJ
         "A later client did not receive the occupied driver seat");
     Check(LateJoinClient.VehicleFrames.at(vehicle).Position == at_wall,
         "A later client did not receive the vehicle's current position");
-    const int contender = LateJoinClient.Soldiers.at(3);
-    send_control(late, contender, true, action);
-    pump([&] { return LateJoinClient.Y.count(contender); });
-    Check(LateJoinClient.VehicleDriver.at(vehicle) == driver, "A second soldier took an occupied driver seat");
+    const int passenger = LateJoinClient.Soldiers.at(3);
+    send_control(late, passenger, true, action);
+    pump([&] { return LateJoinClient.VehiclePassenger.at(vehicle) == passenger; });
+    Check(LateJoinClient.VehicleDriver.at(vehicle) == driver, "An ally displaced the current driver");
+    send_control(late, passenger, false, 0, true, 0);
+    for (int i = 0; i < 5; ++i) {
+        session.Advance(100ms);
+    }
+    pump([&] { return LateJoinClient.SeatedSoldiers.count(passenger); });
+    Check(observer.Position == at_wall && observer.Yaw == at_wall_yaw && std::abs(observer.YawRate) < 0.015f,
+        "A passenger steered the vehicle");
+
+    LoadingJoinClient = {};
+    Connect_Join_Client(full_vehicle_observer, u"Loading", u"testpass", JoinKey, Receive_Loading_Join);
+    pump([&] { return LoadingJoinClient.OptionsTime.has_value(); });
+    Send_Bio(full_vehicle_observer, u"Loading", PLAYERTYPE_NOD, 1, "C&C_Test.mix");
+    pump([&] { return LoadingJoinClient.GameDataTime && LoadingJoinClient.VehiclePassenger.count(vehicle); });
+    const int third_ally = LoadingJoinClient.Soldiers.at(4);
+    send_control(full_vehicle_observer, third_ally, true, action);
+    Check(LoadingJoinClient.VehicleDriver.at(vehicle) == driver &&
+        LoadingJoinClient.VehiclePassenger.at(vehicle) == passenger &&
+        LoadingJoinClient.SeatedSoldiers.count(passenger) && !LoadingJoinClient.SeatedSoldiers.count(third_ally),
+        "The later client did not receive both seats or entered a full vehicle");
+    join.Disconnected(4);
+    pump([&] { return SecondJoinClient.Deleted.count(third_ally); });
 
     for (int i = 0; i < 7; ++i) {
         send_control(first, driver, false, 0, true, 255, true);
@@ -1758,11 +1793,19 @@ void Check_Vehicle_Transport(const HeadlessCollision &collision, const HeadlessJ
     const float exit_y = stopped.Y + 0.5f * std::sin(stopped_yaw) - 0.65f * std::cos(stopped_yaw);
     pump([&] { return LateJoinClient.VehicleDriver.at(vehicle) == -1 &&
         std::abs(LateJoinClient.Y.at(driver) - exit_y) <= 0.18f; });
-    Check(!observer.Engine && observer.Position == stopped, "Exit moved the vehicle or left its engine on");
+    Check(!observer.Engine && observer.Position == stopped && LateJoinClient.VehiclePassenger.at(vehicle) == passenger &&
+        LateJoinClient.VehicleTeam.at(vehicle) == PLAYERTYPE_NOD, "Driver exit changed the passenger seat, team or pose");
+    send_control(late, passenger, false, 0, true);
+    Check(!observer.Engine && observer.Position == stopped, "An unpiloted vehicle accepted passenger input");
     send_control(first, driver, false, action);
     pump([&] { return SecondJoinClient.VehicleDriver.at(vehicle) == driver; });
     join.Disconnected(1);
-    pump([&] { return SecondJoinClient.Deleted.count(driver) && SecondJoinClient.VehicleDriver.at(vehicle) == -1; });
+    pump([&] { return SecondJoinClient.Deleted.count(driver) && SecondJoinClient.VehicleDriver.at(vehicle) == -1 &&
+        SecondJoinClient.VehiclePassenger.at(vehicle) == passenger; });
+    send_control(late, passenger, false, action);
+    pump([&] { return SecondJoinClient.VehiclePassenger.at(vehicle) == -1; });
+    Check(SecondJoinClient.VehicleTeam.at(vehicle) == PLAYERTYPE_NEUTRAL && !observer.Engine,
+        "The vehicle did not become neutral after the last passenger left");
     session.Reset_Map(maps.front().Collision);
     pump([&] { return SecondJoinClient.Deleted.count(vehicle); });
 }
@@ -1783,7 +1826,7 @@ void Check_Vehicle_Contacts(const HeadlessCollision &collision)
     const auto &first = simulation.Vehicle_State(0);
     const auto &second = simulation.Vehicle_State(1);
     const auto &aircraft = simulation.Vehicle_State(2);
-    simulation.Set_Vehicle_Driver(0, 1, first.Transform.Get_Translation());
+    simulation.Set_Vehicle_Seat(0, 0, 1, first.Transform.Get_Translation());
 
     simulation.Set_Move_Input(2, Vector2(-1, 0));
     advance(35);
@@ -1808,7 +1851,7 @@ void Check_Vehicle_Contacts(const HeadlessCollision &collision)
     advance(18);
     const float first_start = first.Transform.Get_Translation().X;
     const float second_start = second.Transform.Get_Translation().X;
-    simulation.Set_Vehicle_Driver(1, 3, second.Transform.Get_Translation());
+    simulation.Set_Vehicle_Seat(1, 0, 3, second.Transform.Get_Translation());
     simulation.Set_Vehicle_Input(0, Vector3(1, 0, 0));
     simulation.Set_Vehicle_Input(1, Vector3(-1, 0, 0));
     advance(45);
@@ -2146,14 +2189,18 @@ void Check_Proximity_Combat(const HeadlessCollision &collision, const HeadlessJo
         controls(first, owner, false, aim, action, 0, false);
         pump([&] { return SecondJoinClient.VehicleDriver.at(vehicle) == owner; });
         check_armed(); // Friendly fire is enabled for the fixture.
-        controls(first, owner, false, aim, action, 0, false);
-        pump([&] { return SecondJoinClient.VehicleDriver.at(vehicle) == -1; });
         controls(second, enemy, true, {-8, 0, 0}, 0, 0, true);
         advance(2);
         controls(second, enemy, false, {-8, 0, 0}, 0, 0, true);
         advance(2);
         controls(second, enemy, false, {-8, 0, 0}, 0, 0, false);
         check_armed(); // The opposing soldier can reach the seat from outside the radius.
+        controls(second, enemy, false, {-8, 0, 0}, action, 0, false);
+        check_armed();
+        Check(SecondJoinClient.VehicleDriver.at(vehicle) == owner && SecondJoinClient.VehiclePassenger.at(vehicle) == -1,
+            "An opposing soldier boarded a vehicle containing an ally of the mine owner");
+        controls(first, owner, false, aim, action, 0, false);
+        pump([&] { return SecondJoinClient.VehicleDriver.at(vehicle) == -1; });
         controls(second, enemy, false, {-8, 0, 0}, action, 0, false);
         pump([&] { return FirstJoinClient.VehicleDriver.at(vehicle) == enemy; });
         advance(6);
@@ -2457,6 +2504,9 @@ void Check_Vehicle_Combat(const HeadlessCollision &collision, HeadlessJoinData d
         moved.Position.X - original_position.X > 0.4f &&
         (moved.Position - vehicle_position - *moved.AttachedOffset).Length() < 0.24f,
         "Late join did not receive the charge at its translated vehicle attachment");
+    const int passenger = LateJoinClient.Soldiers.at(3);
+    controls(late, passenger, true, 1u << ControlClass::BOOLEAN_ACTION, 0);
+    pump([&] { return SecondJoinClient.VehiclePassenger.at(vehicle) == passenger; });
 
     controls(gdi, shooter, false, 1u << ControlClass::BOOLEAN_WEAPON_USE, 0);
     pump([&] { return vitals(117, 18) && LateJoinClient.Deleted.count(moved_charge) &&
@@ -2474,12 +2524,15 @@ void Check_Vehicle_Combat(const HeadlessCollision &collision, HeadlessJoinData d
     pump([&] {
         return FirstJoinClient.Deleted.count(vehicle) && SecondJoinClient.Deleted.count(vehicle) &&
             FirstJoinClient.Deleted.count(orphaned_charge) && SecondJoinClient.Deleted.count(orphaned_charge) &&
-            !SecondJoinClient.SeatedSoldiers.count(driver) && !FirstJoinClient.WreckOwners.empty() &&
+            !SecondJoinClient.SeatedSoldiers.count(driver) && !SecondJoinClient.SeatedSoldiers.count(passenger) &&
+            !FirstJoinClient.WreckOwners.empty() &&
             !SecondJoinClient.WreckOwners.empty() && SecondJoinClient.Vitals.at(shooter).Health < 102;
     });
     for (const auto *client : {&FirstJoinClient, &SecondJoinClient}) {
         Check(client->WreckOwners == std::vector<int>{shooter} && client->Vitals.at(driver).Health == 102 &&
-            client->KillMessages.empty(), "Vehicle destruction must eject the driver alive and play one explosion");
+            client->Vitals.at(passenger).Health == 102 &&
+            std::abs(client->Y.at(driver) - client->Y.at(passenger)) > 0.5f && client->KillMessages.empty(),
+            "Vehicle destruction must eject both occupants alive and play one explosion");
         Check(client->Charges.empty() && client->ExplosionOwners == std::vector<int>{shooter} &&
             client->DisarmOwners.empty(), "Charges on a destroyed vehicle must disappear silently");
     }

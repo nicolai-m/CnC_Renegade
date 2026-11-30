@@ -33,12 +33,14 @@ public:
 
     struct Vehicle {
         Matrix3D Transform;
+        std::vector<int> Seats; // Peer IDs. An empty seat contains zero.
         Vector3 Velocity{0, 0, 0};
         float YawRate = 0;
-        int Driver = 0;
         Vector3 Input{0, 0, 0}; // Forward, left and up in vehicle space.
         float Steering = 0;
         bool Falling = false;
+
+        int Driver() const { return Seats.empty() ? 0 : Seats.front(); }
     };
 
     explicit HeadlessSimulation(const HeadlessCollision &collision);
@@ -53,10 +55,11 @@ public:
     bool Set_Move_Input(int player_id, const Vector2 &direction);
     void Set_Soldier_Solid(int player_id, bool solid);
     const Vehicle &Vehicle_State(std::size_t index) const { return Vehicles[index].State; }
-    void Set_Vehicle_Driver(std::size_t index, int player_id, const Vector3 &position, bool grounded_exit = true);
+    void Set_Vehicle_Seat(std::size_t index, std::size_t seat, int player_id, const Vector3 &position,
+        bool grounded_exit = true);
     void Set_Vehicle_Input(std::size_t index, const Vector3 &input, float turn = 0);
-    std::optional<Vector3> Find_Vehicle_Exit(std::size_t index) const;
-    Vector3 Find_Wreck_Exit(std::size_t index) const;
+    std::optional<Vector3> Find_Vehicle_Exit(std::size_t index, bool check_infantry = true) const;
+    Vector3 Find_Wreck_Exit(std::size_t index, std::size_t seat) const;
     void Deactivate_Vehicle(std::size_t index);
     OBBoxClass Vehicle_Bounds(std::size_t index) const;
     void Advance(Clock::duration elapsed);
@@ -85,6 +88,7 @@ private:
     std::optional<Matrix3D> Find_Vehicle_Ground(std::size_t index, Matrix3D pose, float drop) const;
     void Tick_Aircraft(std::size_t index, Vehicle &aircraft);
     void Tick_Vehicle(std::size_t index, VehicleActor &actor);
+    bool Exit_Blocked_By_Infantry(const AABoxClass &bounds) const;
     std::optional<Vector3> Find_Stand_Position(const Vector3 &position, float drop) const;
     void Slide_Soldier(Soldier &soldier, Vector3 move) const;
     void Tick();

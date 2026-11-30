@@ -177,16 +177,19 @@ the amount restored. A beam can also disarm enemy C4 and proximity mines.
 The server sends the original harmless disarm effect and removes the charge.
 
 Linux loads ground vehicles, aircraft, and stationary turrets placed
-directly in a map's saved scene and sends them to clients. Use the action key at a ground
-vehicle's original entry zone to take the driver seat. The server processes
+directly in a map's saved scene and sends them to clients. Use the action key
+at an original entry zone to take the first free seat. Allies can share a
+vehicle up to the preset capacity. The driver seat controls movement and
+can be refilled while passengers stay aboard. The server processes
 acceleration, reverse and steering from the original controls at 50 Hz.
 Vehicles follow the ground and stop at static obstacles, other vehicles, and
 standing soldiers. Infantry can walk around vehicle hulls. The server uses the
 collision boxes from the W3D vehicle models and the infantry collision box
 for those contacts. The server brakes when driving input expires and
 uses the vehicle's current position and heading to find a clear exit. It
-replicates the current pose and seat to clients, including late joins, and
-clears the seat if the driver disconnects.
+replicates the current pose and all seats to clients, including late joins,
+and clears each occupant's seat on exit or disconnect. The vehicle becomes
+neutral when the last occupant leaves.
 
 Placed VTOL aircraft use the original forward, strafe, lift, and turn inputs.
 With the default keys, Space climbs and C descends. The server simulates flight
@@ -198,11 +201,11 @@ disconnects descends with its engine off.
 Infantry weapons and nearby C4 explosions damage placed ground vehicles and
 VTOL aircraft according to the vehicle's saved armor. Repair guns restore
 the hull first and then the shield, even when `CanRepairBuildings=no`. At
-zero hull health the server releases the driver near the wreck, sends the
+zero hull health the server ejects the occupants near the wreck, sends the
 original explosion, and removes the vehicle and its collision box.
 
 Driving and flight use simplified motion models. Suspension, aircraft pitch
-and roll, impact damage and pushing, passenger seats, vehicle weapons, and AI
+and roll, impact damage and pushing, vehicle weapons, and AI
 turret behavior still need to be ported.
 
 `TimeLimitMinutes` starts counting down when the server starts the loaded map.
@@ -247,7 +250,7 @@ vehicles leave an armed mine in place.
 The repair fixture verifies the unlimited clip, capped repairs, scoring,
 the building repair setting, and disarming remote C4 and proximity mines.
 The vehicle fixture checks the legacy save pointer and packet layout, entry
-range, exclusive driver occupancy, acceleration, reverse and steering,
+range, team and seat limits, driver-only movement, acceleration, reverse and steering,
 collision with a vehicle-only wall, braking when input expires, current pose
 on late joins, exit placement after driving, disconnects, and map reset.
 The dynamic collision fixture checks infantry and vehicle contacts, cars
@@ -255,7 +258,7 @@ moving toward each other, and a car stopping at a parked aircraft.
 The flight case checks takeoff, turn and strafe updates, the map ceiling,
 hover after input timeout, late joins, landing, and pilot disconnects.
 The vehicle combat case checks hull and shield damage, repair order and limits,
-driver ejection, explosion damage, and removal for late joiners. It also
+occupant ejection, explosion damage, and removal for late joiners. It also
 checks C4 attachment and detonation on a moving vehicle and silent removal
 when the host is destroyed.
 

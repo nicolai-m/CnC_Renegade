@@ -53,6 +53,7 @@ public:
 private:
     static constexpr float WeaponSwitchSeconds = 1.0f; // WeaponClass::Select uses two half-second switch states.
     enum class WeaponState { Switching, Ready, Charging, Firing, Reloading };
+    enum class VehicleExit { Requested, Forced, Destroyed };
 
     struct Peer {
         int SoldierObject;
@@ -156,12 +157,12 @@ private:
         Vector3 Position;
         int ShooterObject;
         int Team;
-        int EjectedSoldier;
+        std::vector<int> EjectedSoldiers;
     };
 
     bool Read_Control(cPacket &packet, int peer_id, Peer &peer);
     bool Use_Vehicle(int peer_id, Peer &peer);
-    bool Release_Driver(Peer &peer, bool require_exit = false, bool destroyed = false);
+    bool Release_Occupant(int peer_id, Peer &peer, VehicleExit reason = VehicleExit::Forced);
     void Broadcast_Vehicle(std::size_t index, BYTE dirty);
     void Send_Vehicle(std::size_t index, int recipient, BYTE dirty);
     static void Clear_Soldier(Peer &peer);
@@ -186,7 +187,7 @@ private:
     bool Charge_Triggers(Charge &charge, const Peer &owner, double seconds) const;
     void Detonate_Charge(const Charge &charge);
     void Apply_Blast(const HeadlessExplosionDefinition &blast, const Vector3 &position, int owner, int team,
-        int forced_victim = 0, int ejected_soldier = 0);
+        int forced_victim = 0, const std::vector<int> &ejected_soldiers = {});
     void Detonate_Destroyed_Vehicles();
     void Send_Explosion(int definition, const Vector3 &position, int owner);
     void Send_Charge(const Charge &charge, int recipient, BYTE dirty);
