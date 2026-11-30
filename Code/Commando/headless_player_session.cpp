@@ -124,6 +124,7 @@ bool HeadlessPlayerSession::Attach_Player(int peer_id, int player_type, int sold
     const int control = previous == Peers.end() ? 0 : previous->second.ControlObject;
     auto &peer = Peers.insert_or_assign(peer_id, Peer{soldier_object_id, forward, target, control}).first->second;
     peer.Health = preset.Health;
+    Simulation.Set_Soldier_Solid(peer_id, peer.Health > 0);
     peer.Shield = preset.Shield;
     peer.HealthMax = std::max(preset.Health, preset.HealthMax);
     peer.ShieldMax = std::max(preset.Shield, preset.ShieldMax);
@@ -179,6 +180,7 @@ void HeadlessPlayerSession::Set_Player_Loading(int peer_id, bool loading)
     if (const auto found = Peers.find(peer_id); found != Peers.end()) {
         auto &peer = found->second;
         peer.Ready = !loading;
+        Simulation.Set_Soldier_Solid(peer_id, !loading && peer.Health > 0);
         if (loading) {
             Release_Driver(peer);
             peer.MoveAxes.Set(0, 0);
@@ -823,6 +825,7 @@ void HeadlessPlayerSession::Apply_Soldier_Damage(int player_id, Peer &peer, cons
         peer.InputRemaining = {};
         peer.ReloadRequested = false;
         Simulation.Set_Move_Input(player_id, peer.MoveAxes);
+        Simulation.Set_Soldier_Solid(player_id, false);
     }
 }
 

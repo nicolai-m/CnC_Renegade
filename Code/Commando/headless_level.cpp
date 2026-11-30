@@ -621,7 +621,7 @@ void HeadlessLevel::Load_Dynamic(const GameDataFile &data, const GameDataFile &d
         for (auto &saved : vehicles) {
             auto &vehicle = saved.State;
             const auto definition = map.Vehicles.find(vehicle.DefinitionId);
-            if (definition == map.Vehicles.end() || definition->second.Kind == VehicleDefinition::Flying) {
+            if (definition == map.Vehicles.end()) {
                 continue;
             }
             const auto part = physics.find(saved.PhysicsPointer);
@@ -634,7 +634,7 @@ void HeadlessLevel::Load_Dynamic(const GameDataFile &data, const GameDataFile &d
             vehicle.Seats = definition->second.Seats;
             vehicle.UsesVehiclePhysics = definition->second.Kind != VehicleDefinition::Turret;
             vehicle.Tracked = definition->second.Kind == VehicleDefinition::Tank;
-            if (vehicle.UsesVehiclePhysics) {
+            if (vehicle.UsesVehiclePhysics && definition->second.Kind != VehicleDefinition::Flying) {
                 vehicle.Entrances = definition->second.Entrances;
                 vehicle.Exits = definition->second.Exits;
             }

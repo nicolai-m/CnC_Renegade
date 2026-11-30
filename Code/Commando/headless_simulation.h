@@ -15,6 +15,7 @@
 class HeadlessCollision;
 class AABoxClass;
 class OBBoxClass;
+struct CastResultStruct;
 
 class HeadlessSimulation {
 public:
@@ -48,6 +49,7 @@ public:
 
     // World-space movement axes in [-1, 1], held until the next input.
     bool Set_Move_Input(int player_id, const Vector2 &direction);
+    void Set_Soldier_Solid(int player_id, bool solid);
     const Vehicle &Vehicle_State(std::size_t index) const { return Vehicles[index].State; }
     void Set_Vehicle_Driver(std::size_t index, int player_id, const Vector3 &position);
     void Set_Drive_Input(std::size_t index, const Vector2 &input);
@@ -60,6 +62,7 @@ private:
         Vector2 MoveInput{0, 0};
         float VerticalSpeed = 0;
         bool Seated = false;
+        bool Solid = true;
     };
 
     struct VehicleActor {
@@ -69,6 +72,9 @@ private:
     };
 
     OBBoxClass Vehicle_Box(std::size_t index, const Matrix3D &pose) const;
+    CastResultStruct Sweep_Actors(const OBBoxClass &box, const Vector3 &move,
+        std::optional<std::size_t> driver_vehicle = std::nullopt) const;
+    CastResultStruct Sweep_Soldier(const Vector3 &feet, const Vector3 &move) const;
     std::optional<Matrix3D> Find_Vehicle_Ground(std::size_t index, Matrix3D pose, float drop) const;
     void Tick_Vehicle(std::size_t index, VehicleActor &actor);
     std::optional<Vector3> Find_Stand_Position(const Vector3 &position, float drop) const;

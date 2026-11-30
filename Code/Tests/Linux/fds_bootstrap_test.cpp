@@ -188,7 +188,7 @@ std::string Collision_Data(uint32 last_vertex = 2, bool with_vehicle = false)
         vehicle_geometry = box("testmesh.road", W3D_BOX_ATTRIBUTE_ALIGNED | W3D_MESH_FLAG_COLLISION_TYPE_PHYSICAL,
             {0, 0, -0.5f}, {3.5f, 4.0f, 0.5f}) +
             box("testmesh.vehicle_wall", W3D_BOX_ATTRIBUTE_ALIGNED | W3D_MESH_FLAG_COLLISION_TYPE_VEHICLE,
-                {1.4f, 2, 0.9f}, {0.1f, 1.2f, 0.9f}) +
+                {1.7f, 2, 0.9f}, {0.1f, 1.2f, 0.9f}) +
             box("TEST_CAR.WORLDBOX", W3D_BOX_ATTRIBUTE_ORIENTED, {0, 0, 0.2f}, {0.55f, 0.28f, 0.45f}) +
             Chunk(W3D_CHUNK_HLOD, Chunk(W3D_CHUNK_HLOD_HEADER, Bytes(car), false) +
                 parts(W3D_CHUNK_HLOD_LOD_ARRAY, 1, part("TEST_CAR.WORLDBOX", 0)));
@@ -225,14 +225,15 @@ std::string Collision_Data(uint32 last_vertex = 2, bool with_vehicle = false)
 }
 
 std::string Dynamic_Data(float spawn_y = 2, bool with_buildings = false, float gdi_spawn_x = 6,
-    bool with_vehicle = false)
+    bool with_vehicle = false, bool with_traffic = false)
 {
-    auto spawner = [spawn_y](sint32 id, sint32 definition, float x) {
-        const std::array<float, 12> transform{1, 0, 0, x, 0, 1, 0, spawn_y, 0, 0, 1, 3};
+    auto spawner = [](sint32 id, sint32 definition, float x, float y) {
+        const std::array<float, 12> transform{1, 0, 0, x, 0, 1, 0, y, 0, 0, 1, 3};
         return Chunk(1014991133, Chunk(1014991054,
             Micro(1, id) + Micro(2, transform) + Micro(3, definition) + Micro(6, uint8{1}), false));
     };
-    const auto spawners = Chunk(916991657, spawner(10, 100, -6) + spawner(20, 200, gdi_spawn_x));
+    const auto spawners = Chunk(916991657, spawner(10, 100, -6, with_vehicle && !with_traffic ? 1.15f : spawn_y) +
+        spawner(20, 200, gdi_spawn_x, spawn_y));
     auto building = [](sint32 preset, sint32 id, std::array<float, 3> position, float health) {
         const std::array<float, 4> sphere{position[0], position[1], position[2], 5.0f};
         const auto defense = Chunk(914991020, Micro(3, health) + Micro(4, health) + Micro(5, uint32{17}) +
@@ -245,19 +246,30 @@ std::string Dynamic_Data(float spawn_y = 2, bool with_buildings = false, float g
     const auto buildings = with_buildings ?
         building(300, 42, {-4, 2, 1.62f}, 30) + building(301, 43, {-6, 0.8f, 1.62f}, 80) :
         building(300, 42, {5, 1, 2}, 0);
-    constexpr uint32 vehicle_pointer = 0x10203040;
-    const auto vehicle = with_vehicle ? Chunk(CHUNKID_GAME_OBJECT_VEHICLE, Chunk(0x00100101,
-        Chunk(910991407, Micro(2, sint32{310}), false) +
-        Chunk(207011214, Micro(1, sint32{PLAYERTYPE_NEUTRAL}), false) +
-        Chunk(910991146, Micro(10, vehicle_pointer), false) +
-        Chunk(914991020, Micro(3, 125.0f) + Micro(6, 50.0f) + Micro(8, sint32{23}), false))) : "";
-    const std::array<float, 12> transform{1, 0, 0, -6.5f, 0, 1, 0, 2, 0, 0, 1, 0.25f};
-    const auto physical = Chunk(0x00100100, Bytes(vehicle_pointer + uint32{0x28}), false) + Chunk(0x00100101,
-        Chunk(0x00660055, Micro(2, vehicle_pointer), false) +
-        Chunk(0x00660056, Chunk(0x10000, Chunk(0x00555040, Micro(1, "TEST_CAR") + Micro(2, transform), false))));
-    const auto dynamic = with_vehicle ? Chunk(CHUNKID_WWPHYS_BEGIN + 0x50, Chunk(0x7001,
-        Chunk(0x890100, Chunk(0x890101, Chunk(0x2010a, physical))))) : "";
-    const auto objects = Chunk(916991654, Chunk(916991653, buildings + vehicle));
+    std::string vehicles;
+    std::string physics;
+    const auto place_vehicle = [&](uint32 pointer, sint32 preset, float x) {
+        vehicles += Chunk(CHUNKID_GAME_OBJECT_VEHICLE, Chunk(0x00100101,
+            Chunk(910991407, Micro(2, preset), false) +
+            Chunk(207011214, Micro(1, sint32{PLAYERTYPE_NEUTRAL}), false) +
+            Chunk(910991146, Micro(10, pointer), false) +
+            Chunk(914991020, Micro(3, 125.0f) + Micro(6, 50.0f) + Micro(8, sint32{23}), false)));
+        const std::array<float, 12> transform{1, 0, 0, x, 0, 1, 0, 2, 0, 0, 1, 0.25f};
+        const auto physical = Chunk(0x00100100, Bytes(pointer + uint32{0x28}), false) + Chunk(0x00100101,
+            Chunk(0x00660055, Micro(2, pointer), false) + Chunk(0x00660056,
+                Chunk(0x10000, Chunk(0x00555040, Micro(1, "TEST_CAR") + Micro(2, transform), false))));
+        physics += Chunk(0x890101, Chunk(preset == 311 ? 0x2010f : 0x2010a, physical));
+    };
+    if (with_vehicle) {
+        place_vehicle(0x10203040, 310, -7.02f);
+    }
+    if (with_traffic) {
+        place_vehicle(0x10203140, 310, -4.95f);
+        place_vehicle(0x10203240, 311, -8.85f);
+    }
+    const auto dynamic = physics.empty() ? "" :
+        Chunk(CHUNKID_WWPHYS_BEGIN + 0x50, Chunk(0x7001, Chunk(0x890100, physics)));
+    const auto objects = Chunk(916991654, Chunk(916991653, buildings + vehicles));
     return Chunk(1011991649, Chunk(CHUNKID_COMBAT, objects + spawners) + dynamic);
 }
 
@@ -459,8 +471,11 @@ std::string Definitions(bool with_repair_weapon = false)
         Chunk(930991657, Micro(1, sint32{0}) + Micro(32, sint32{2}), false) +
         Chunk(0x11051106, Micro(1, sint32{8}) + Micro(2, entry_zone), false) +
         Chunk(0x11051106, Micro(1, sint32{9}) + Micro(4, exit_transform), false)));
+    const auto aircraft = Chunk(CHUNKID_GAME_OBJECT_DEF_VEHICLE, Chunk(0x00100101,
+        Chunk(0x100, Micro(1, sint32{311}), false) +
+        Chunk(930991657, Micro(1, sint32{3}) + Micro(32, sint32{2}), false)));
     return Chunk(CHUNKID_SAVELOAD_DEFMGR, Chunk(0x101,
-        definition(100, PLAYERTYPE_NOD) + definition(200, PLAYERTYPE_GDI) + vehicle +
+        definition(100, PLAYERTYPE_NOD) + definition(200, PLAYERTYPE_GDI) + vehicle + aircraft +
         building(300, "plant") + building(301, "base") + terminal +
         soldier(400, "CnC_Nod_Minigunner_0", 500) + soldier(401, "CnC_GDI_MiniGunner_0", 501) +
         soldier(402, "CnC_Nod_Engineer_0", 500, 624) + soldier(403, "CnC_GDI_Engineer_0", 501, 624) +
@@ -1590,8 +1605,8 @@ void Check_Vehicle_Driving(const HeadlessCollision &collision, const HeadlessJoi
         send_control(first, driver, false, 0, true);
     }
     session.Advance(100ms);
-    pump([&] { return observer.Position.X > -5.55f && std::abs(observer.Velocity.X) < 0.08f; });
-    Check(observer.Position.X < -5.14f && observer.Position.X > start.X + 0.9f,
+    pump([&] { return observer.Position.X > -5.2f && std::abs(observer.Velocity.X) < 0.08f; });
+    Check(observer.Position.X < -4.8f && observer.Position.X > start.X + 0.9f,
         "Vehicle hull did not stop at the static vehicle-only wall");
     const auto at_wall = observer.Position;
 
@@ -1628,12 +1643,61 @@ void Check_Vehicle_Driving(const HeadlessCollision &collision, const HeadlessJoi
     pump([&] { return LateJoinClient.VehicleDriver.at(vehicle) == -1 &&
         std::abs(LateJoinClient.Y.at(driver) - exit_y) <= 0.18f; });
     Check(!observer.Engine && observer.Position == stopped, "Exit moved the vehicle or left its engine on");
-    send_control(late, contender, false, action);
-    pump([&] { return SecondJoinClient.VehicleDriver.at(vehicle) == contender; });
-    join.Disconnected(3);
-    pump([&] { return SecondJoinClient.Deleted.count(contender) && SecondJoinClient.VehicleDriver.at(vehicle) == -1; });
+    send_control(first, driver, false, action);
+    pump([&] { return SecondJoinClient.VehicleDriver.at(vehicle) == driver; });
+    join.Disconnected(1);
+    pump([&] { return SecondJoinClient.Deleted.count(driver) && SecondJoinClient.VehicleDriver.at(vehicle) == -1; });
     session.Reset_Map(maps.front().Collision);
     pump([&] { return SecondJoinClient.Deleted.count(vehicle); });
+}
+
+void Check_Vehicle_Contacts(const HeadlessCollision &collision)
+{
+    const auto &definitions = collision.Level().Vehicles();
+    Check(definitions.size() == 3 && definitions[2].UsesVehiclePhysics && definitions[2].Entrances.empty(),
+        "The parked aircraft needs an original vehicle hull and packet type");
+    HeadlessSimulation simulation(collision);
+    Check(simulation.Spawn_Soldier(1, PLAYERTYPE_NOD) && simulation.Spawn_Soldier(2, PLAYERTYPE_NOD) &&
+        simulation.Spawn_Soldier(3, PLAYERTYPE_GDI), "Could not spawn the dynamic collision test actors");
+    const auto advance = [&](int ticks) {
+        for (int tick = 0; tick < ticks; ++tick) {
+            simulation.Advance(HeadlessSimulation::TickInterval);
+        }
+    };
+    const auto &first = simulation.Vehicle_State(0);
+    const auto &second = simulation.Vehicle_State(1);
+    const auto &aircraft = simulation.Vehicle_State(2);
+    simulation.Set_Vehicle_Driver(0, 1, first.Transform.Get_Translation());
+
+    simulation.Set_Move_Input(2, Vector2(-1, 0));
+    advance(35);
+    const auto soldier_x = simulation.Find_Soldier(2)->Position.X;
+    Check(soldier_x > -6.22f && soldier_x < -6.12f, "Infantry moved through the parked chassis");
+    simulation.Set_Move_Input(2, Vector2(0, 0));
+    simulation.Set_Drive_Input(0, Vector2(1, 0));
+    advance(32);
+    Check(std::abs(first.Transform.Get_Translation().X + 7.02f) < 0.03f &&
+        std::abs(simulation.Find_Soldier(2)->Position.X - soldier_x) < 0.001f,
+        "Driving through a standing soldier was not blocked");
+
+    simulation.Set_Soldier_Solid(2, false);
+    advance(70);
+    const auto at_car = first.Transform.Get_Translation();
+    Check(at_car.X > -6.18f && at_car.X < -5.99f && std::abs(first.Velocity.X) < 0.01f,
+        "A non-solid soldier blocked traffic or the first car crossed the second hull");
+    simulation.Set_Vehicle_Driver(1, 3, second.Transform.Get_Translation());
+    simulation.Set_Drive_Input(1, Vector2(-1, 0));
+    advance(25);
+    Check(second.Transform.Get_Translation().X - first.Transform.Get_Translation().X > 1.10f,
+        "Opposing traffic interpenetrated during the same tick");
+
+    simulation.Set_Drive_Input(1, Vector2(0, 0));
+    simulation.Set_Drive_Input(0, Vector2(-1, 0));
+    advance(100);
+    const auto at_aircraft = first.Transform.Get_Translation();
+    Check(at_aircraft.X > -7.82f && at_aircraft.X < -7.63f && std::abs(first.Velocity.X) < 0.01f &&
+        aircraft.Transform.Get_Translation() == definitions[2].Transform.Get_Translation(),
+        "The parked aircraft did not block the ground vehicle without moving");
 }
 
 bool Has_Combat_Counts(const Join_Client_State &client, int killer, int victim, int killer_team, int victim_team)
@@ -2623,6 +2687,13 @@ int main(int argc, char **argv)
         const auto vehicles_collision = HeadlessCollision::Load(std::move(vehicles_level),
             [&](const std::string &name) { return vehicles_archive.Find(name); }, vehicles_archive.Find("vehicles.dep"));
         Check_Vehicle_Driving(vehicles_collision, charge_join_data);
+        Write_Archive(data / "C&C_Traffic.mix", {{"TRAFFIC.LDD", Dynamic_Data(2, false, 6, true, true)}});
+        const MixArchive traffic_archive(data / "C&C_Traffic.mix");
+        auto traffic_level = HeadlessLevel::Load(vehicles_archive.Find("vehicles.lsd").value(),
+            traffic_archive.Find("traffic.ldd").value(), core.Find("objects.ddb").value(), std::nullopt);
+        const auto traffic_collision = HeadlessCollision::Load(std::move(traffic_level),
+            [&](const std::string &name) { return vehicles_archive.Find(name); }, vehicles_archive.Find("vehicles.dep"));
+        Check_Vehicle_Contacts(traffic_collision);
         Check_Building_Combat(buildings_collision, true, &charge_join_data);
         const auto remote_join_data = Load_Headless_Join_Data(838, charge_armor, core.Find("strings.tdb").value(),
             core.Find("objects.ddb").value(), std::nullopt, [](const std::string &) { return std::nullopt; },
