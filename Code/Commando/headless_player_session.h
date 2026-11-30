@@ -104,6 +104,11 @@ private:
         float Fraction;
     };
 
+    struct VehicleIntersection {
+        std::size_t Index;
+        float Fraction;
+    };
+
     struct Charge {
         int ObjectId;
         int OwnerPeer;
@@ -121,6 +126,7 @@ private:
         std::optional<std::size_t> Building;
         bool StuckMCT = false;
         int AttachedPeer = 0;
+        std::optional<std::size_t> AttachedVehicle;
         int AttachedObject = 0;
         Vector3 AttachedOffset{0, 0, 0};
     };
@@ -164,6 +170,8 @@ private:
     void Fire_Bullet(int player_id, const Peer &peer, const HeadlessBulletDefinition &definition);
     bool Trace_Bullet(const Bullet &bullet, const Vector3 &end);
     std::optional<SoldierIntersection> Cast_Soldiers(const LineSegClass &ray, int ignore_object, float limit) const;
+    std::optional<VehicleIntersection> Cast_Vehicles(const LineSegClass &ray, float limit,
+        std::optional<std::size_t> ignored_vehicle = std::nullopt) const;
     void Apply_Soldier_Damage(int player_id, Peer &peer, const Offense &attack);
     void Apply_Vehicle_Damage(std::size_t index, const Offense &attack);
     void Apply_Building_Damage(std::size_t index, bool mct, const Offense &attack);
@@ -173,11 +181,12 @@ private:
     void Advance_Bullets(float seconds);
     void Throw_Charge(int owner, const Peer &peer, const HeadlessChargeDefinition &definition, unsigned mode);
     void Advance_Charges(double seconds, float movement_seconds);
-    void Move_Charge(Charge &charge, float seconds);
+    void Move_Charge(Charge &charge, float seconds, std::optional<std::size_t> owner_vehicle);
+    void Update_Vehicle_Charges();
     bool Charge_Triggers(Charge &charge, const Peer &owner, double seconds) const;
     void Detonate_Charge(const Charge &charge);
     void Apply_Blast(const HeadlessExplosionDefinition &blast, const Vector3 &position, int owner, int team,
-        int attached_peer = 0, int ejected_soldier = 0);
+        int forced_victim = 0, int ejected_soldier = 0);
     void Detonate_Destroyed_Vehicles();
     void Send_Explosion(int definition, const Vector3 &position, int owner);
     void Send_Charge(const Charge &charge, int recipient, BYTE dirty);

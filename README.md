@@ -137,10 +137,14 @@ Clients receive the original building health and destruction updates.
 Building damage and destruction award preset points and credits.
 
 Timed, remote, and proximity C4 use the original weapon, projectile, and explosion
-presets. A throw consumes one charge. The charge sticks
-to terrain, a building component, or a soldier's collision box. Detonation
-damages nearby soldiers, with reduced damage through cover. A charge stuck to
-a building or its Master Control Terminal damages that building according to
+presets. A throw consumes one charge. The charge sticks to terrain, building
+components, soldiers, and the collision hulls of ground vehicles and VTOL
+aircraft. Vehicle attachments follow the position and rotation of the model
+root and are synchronized to late joiners. An attached charge applies its
+full blast to the vehicle before armor and friendly-fire rules. A charge
+disappears if its vehicle is destroyed. Nearby soldiers and vehicles take
+blast damage with reduced damage through cover. A charge stuck to a
+building or its Master Control Terminal damages that building according to
 the armor of the component it hit. Clients receive the charge and the original
 explosion event. A round transition removes any remaining charges.
 
@@ -251,7 +255,9 @@ moving toward each other, and a car stopping at a parked aircraft.
 The flight case checks takeoff, turn and strafe updates, the map ceiling,
 hover after input timeout, late joins, landing, and pilot disconnects.
 The vehicle combat case checks hull and shield damage, repair order and limits,
-driver ejection, explosion damage, and removal for late joiners.
+driver ejection, explosion damage, and removal for late joiners. It also
+checks C4 attachment and detonation on a moving vehicle and silent removal
+when the host is destroyed.
 
 On Linux arm64 and with the Linux amd64 build running under QEMU, graphical EA
 1.038 Windows clients loaded `C&C_Field.mix`, spawned and displayed another

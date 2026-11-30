@@ -879,9 +879,12 @@ struct Join_Client_State {
         bool MCT = false;
         int AttachedObject = 0;
         ULONG Health = 0;
+        Vector3 Position{0, 0, 0};
+        std::optional<Vector3> AttachedOffset;
     };
     std::map<int, Charge> Charges;
     std::vector<int> ExplosionOwners;
+    std::vector<Vector3> ExplosionPositions;
     std::vector<int> DisarmOwners;
     std::vector<int> WreckOwners;
     std::set<int> Deleted;
@@ -1013,7 +1016,8 @@ void Read_Player(cPacket &packet, Join_Client_State &client, int object, bool cr
         WCHAR name[64];
         packet.Get_Wide_Terminated_String(name, 64);
         const std::u16string nickname(name);
-        Check(nickname == u"First" || nickname == u"Second" || nickname == u"Late", "Unexpected player name");
+        Check(nickname == u"First" || nickname == u"Second" || nickname == u"Late" || nickname == u"Loading",
+            "Unexpected player name");
     }
     const int id = Field<int>(packet);
     Check(creation ? client.Players.emplace(id, object).second : client.Players.at(id) == object,
@@ -1220,8 +1224,9 @@ void Read_Charge_Rare(cPacket &packet, Join_Client_State &client, int object)
     packet.Get_Terminated_String(animation, sizeof(animation), true);
     Check(std::string(model) == "charge" && *animation == 0 &&
         Field<int>(packet) == 0 && Field<int>(packet) == 0 && Field<int>(packet) == 3 &&
-        Field<int>(packet) == 0 && Field<int>(packet) == 0 && Field<int>(packet) == PLAYERTYPE_NOD &&
-        !Field<bool>(packet), "Invalid C4 model or team");
+        Field<int>(packet) == 0 && Field<int>(packet) == 0, "Invalid C4 model or animation");
+    const int team = Field<int>(packet);
+    Check((team == PLAYERTYPE_NOD || team == PLAYERTYPE_GDI) && !Field<bool>(packet), "Invalid C4 team or HUD");
     const int ammo = Field<int>(packet);
     Check(ammo == 642 || ammo == 646 || ammo == 647, "Invalid C4 ammo preset");
     auto &charge = client.Charges[object];
@@ -1232,10 +1237,23 @@ void Read_Charge_Rare(cPacket &packet, Join_Client_State &client, int object)
     }
     charge.Stuck = Field<bool>(packet);
     if (charge.Stuck) {
-        Read_Join_Position_Y(packet, client.MapCRC);
+        charge.Position = Read_Join_Position(packet, client.MapCRC);
         charge.MCT = Field<bool>(packet);
-        Check(!Field<bool>(packet), "C4 unexpectedly attached to a soldier");
+        const bool attached = Field<bool>(packet);
         charge.AttachedObject = Field<int>(packet);
+        if (attached) {
+            Check(client.VehicleDriver.count(charge.AttachedObject) ||
+                std::any_of(client.Soldiers.begin(), client.Soldiers.end(), [&](const auto &soldier) {
+                    return soldier.second == charge.AttachedObject;
+                }), "C4 attachment referenced an object before its creation");
+            Vector3 offset;
+            for (int axis = 0; axis < 3; ++axis) {
+                packet.Get_Bits(code, 15);
+                offset[axis] = 90.0f * (2.0f * code / 32767 - 1.0f);
+            }
+            Check(Field<int>(packet) == 0, "C4 attachment must use the root bone");
+            charge.AttachedOffset = offset;
+        }
         Check(!Field<bool>(packet), "C4 unexpectedly attached to an animated static object");
     }
 }
@@ -1457,9 +1475,12 @@ void Receive_Join_Packet(cPacket &packet, Join_Client_State &client)
     case 1014: { // cScExplosionEvent.
         const int effect = Field<int>(packet);
         Check(deleting && (effect == 643 || effect == 649 || effect == 651), "Incorrect explosion definition");
-        Read_Join_Position_Y(packet, client.MapCRC);
+        const auto position = Read_Join_Position(packet, client.MapCRC);
         const int owner = Field<int>(packet);
         (effect == 651 ? client.WreckOwners : effect == 649 ? client.DisarmOwners : client.ExplosionOwners).push_back(owner);
+        if (effect == 643) {
+            client.ExplosionPositions.push_back(position);
+        }
         break;
     }
     case 1003: { // cWinEvent.
@@ -2315,14 +2336,19 @@ void Check_Vehicle_Combat(const HeadlessCollision &collision, HeadlessJoinData d
     FirstJoinClient = {};
     SecondJoinClient = {};
     LateJoinClient = {};
-    for (auto *client : {&FirstJoinClient, &SecondJoinClient, &LateJoinClient}) {
+    LoadingJoinClient = {};
+    for (auto *client : {&FirstJoinClient, &SecondJoinClient, &LateJoinClient, &LoadingJoinClient}) {
         client->RepairFixture = true;
         client->ShieldArmorCode = 1;
     }
     LateJoinClient.JoiningActiveCombat = true;
-    auto &rifle = data.Soldiers[PLAYERTYPE_GDI].Weapons[1];
+    LoadingJoinClient.JoiningActiveCombat = true;
+    auto &weapons = data.Soldiers[PLAYERTYPE_GDI].Weapons;
+    auto &rifle = weapons[1];
     rifle.PrimaryFire->Bullet = HeadlessBulletDefinition{32, 0, 20, 400, 0};
     rifle.SecondaryFire->Bullet = HeadlessBulletDefinition{1000, 0, 20, 400, 0};
+    // A narrow blast verifies direct damage even when the vehicle origin is outside the blast radius.
+    weapons.back().PrimaryFire->Charge->Explosion = {643, 0.2f, 32, 0, true};
     data.Armor[1].Warheads[0].ShieldAbsorption = 0.5f;
     const std::vector<HeadlessMap> maps{{"C&C_Test.mix", collision, std::move(data)}};
     HeadlessJoinOptions options;
@@ -2350,8 +2376,9 @@ void Check_Vehicle_Combat(const HeadlessCollision &collision, HeadlessJoinData d
     cConnection nod;
     cConnection gdi;
     cConnection late;
+    cConnection after_destruction;
     const auto pump = [&](const auto &ready) {
-        Pump_Clients({&nod, &gdi, &late}, [&] {
+        Pump_Clients({&nod, &gdi, &late, &after_destruction}, [&] {
             server.Service_Read();
             server.Service_Send(true);
             return ready();
@@ -2372,13 +2399,15 @@ void Check_Vehicle_Combat(const HeadlessCollision &collision, HeadlessJoinData d
     const int driver = FirstJoinClient.Soldiers.at(1);
     const int shooter = SecondJoinClient.Soldiers.at(2);
     const int vehicle = SecondJoinClient.VehicleDriver.begin()->first;
-    const auto aim = collision.Level().Vehicles().front().Transform.Get_Translation() - Vector3(-4.15f, 2, -0.2f);
-    const auto controls = [&](cConnection &client, int soldier, bool create, ULONG buttons, ULONG trigger) {
+    const Vector3 shooter_feet(-4.15f, 2, 0);
+    auto aim = collision.Level().Vehicles().front().Transform.Get_Translation() - shooter_feet + Vector3(0, 0, 0.2f);
+    const auto controls = [&](cConnection &client, int soldier, bool create, ULONG buttons, ULONG trigger,
+                              bool moving = false) {
         const int peer = client.Get_Local_Id();
         const int before = received;
         cPacket packet;
         Write_Movement(packet, FirstControlObject + (peer - 1) * 100000, create ? peer : 0,
-            soldier, aim, 21.0f, 8, buttons, trigger, false);
+            soldier, aim, 21.0f, 8, buttons, trigger, moving);
         client.Send_Packet_To_Individual(packet, SERVER_RHOST_ID, create ? SEND_RELIABLE : SEND_UNRELIABLE);
         pump([&] { return received > before; });
         advance();
@@ -2403,24 +2432,64 @@ void Check_Vehicle_Combat(const HeadlessCollision &collision, HeadlessJoinData d
     pump([&] { return vitals(125, 38); });
     controls(gdi, shooter, false, 0, 1);
     pump([&] { return vitals(125, 50); });
+
+    controls(gdi, shooter, false, 1u << ControlClass::BOOLEAN_SELECT_WEAPON_7, 0);
+    const auto attach_charge = [&] {
+        controls(gdi, shooter, false, 0, 1);
+        pump([&] {
+            return SecondJoinClient.Charges.size() == 1 &&
+                SecondJoinClient.Charges.begin()->second.AttachedObject == vehicle;
+        });
+        return SecondJoinClient.Charges.begin()->first;
+    };
+    const int moved_charge = attach_charge();
+    const auto original_position = SecondJoinClient.Charges.at(moved_charge).Position;
+    for (int i = 0; i < 3; ++i) {
+        controls(nod, driver, false, 0, 0, true);
+    }
+    Connect_Join_Client(late, u"Late", u"testpass", JoinKey, Receive_Late_Join);
+    pump([&] { return LateJoinClient.OptionsTime.has_value(); });
+    Send_Bio(late, u"Late", PLAYERTYPE_NOD, 1, "C&C_Test.mix");
+    pump([&] { return LateJoinClient.GameDataTime && LateJoinClient.Charges.count(moved_charge); });
+    const auto moved = LateJoinClient.Charges.at(moved_charge);
+    const auto vehicle_position = LateJoinClient.VehicleFrames.at(vehicle).Position;
+    Check(moved.AttachedObject == vehicle && moved.AttachedOffset &&
+        moved.Position.X - original_position.X > 0.4f &&
+        (moved.Position - vehicle_position - *moved.AttachedOffset).Length() < 0.24f,
+        "Late join did not receive the charge at its translated vehicle attachment");
+
+    controls(gdi, shooter, false, 1u << ControlClass::BOOLEAN_WEAPON_USE, 0);
+    pump([&] { return vitals(117, 18) && LateJoinClient.Deleted.count(moved_charge) &&
+        !FirstJoinClient.ExplosionPositions.empty() && !SecondJoinClient.ExplosionPositions.empty(); });
+    for (const auto *client : {&FirstJoinClient, &SecondJoinClient}) {
+        Check(client->ExplosionPositions.size() == 1 && client->ExplosionPositions.front() == moved.Position,
+            "The explosion must use the moved charge's current position");
+    }
+
+    aim = vehicle_position - shooter_feet + Vector3(0, 0, 0.15f);
+    const int orphaned_charge = attach_charge();
+    aim = SecondJoinClient.Charges.at(orphaned_charge).Position - shooter_feet;
     controls(gdi, shooter, false, 1u << ControlClass::BOOLEAN_SELECT_WEAPON_2, 0);
     controls(gdi, shooter, false, 0, 2);
     pump([&] {
         return FirstJoinClient.Deleted.count(vehicle) && SecondJoinClient.Deleted.count(vehicle) &&
+            FirstJoinClient.Deleted.count(orphaned_charge) && SecondJoinClient.Deleted.count(orphaned_charge) &&
             !SecondJoinClient.SeatedSoldiers.count(driver) && !FirstJoinClient.WreckOwners.empty() &&
             !SecondJoinClient.WreckOwners.empty() && SecondJoinClient.Vitals.at(shooter).Health < 102;
     });
     for (const auto *client : {&FirstJoinClient, &SecondJoinClient}) {
         Check(client->WreckOwners == std::vector<int>{shooter} && client->Vitals.at(driver).Health == 102 &&
             client->KillMessages.empty(), "Vehicle destruction must eject the driver alive and play one explosion");
+        Check(client->Charges.empty() && client->ExplosionOwners == std::vector<int>{shooter} &&
+            client->DisarmOwners.empty(), "Charges on a destroyed vehicle must disappear silently");
     }
     Check(SecondJoinClient.Vitals.at(shooter).Health < 102, "An unshielded soldier in range did not take blast damage");
-    Connect_Join_Client(late, u"Late", u"testpass", JoinKey, Receive_Late_Join);
-    pump([&] { return LateJoinClient.OptionsTime.has_value(); });
-    Send_Bio(late, u"Late", PLAYERTYPE_NOD, 1, "C&C_Test.mix");
-    pump([&] { return LateJoinClient.GameDataTime.has_value(); });
-    Check(LateJoinClient.VehicleDriver.empty() &&
-        LateJoinClient.Vitals.at(shooter).Health == SecondJoinClient.Vitals.at(shooter).Health,
+    Connect_Join_Client(after_destruction, u"Loading", u"testpass", JoinKey, Receive_Loading_Join);
+    pump([&] { return LoadingJoinClient.OptionsTime.has_value(); });
+    Send_Bio(after_destruction, u"Loading", PLAYERTYPE_NOD, 1, "C&C_Test.mix");
+    pump([&] { return LoadingJoinClient.GameDataTime.has_value(); });
+    Check(LoadingJoinClient.VehicleDriver.empty() && LoadingJoinClient.Charges.empty() &&
+        LoadingJoinClient.Vitals.at(shooter).Health == SecondJoinClient.Vitals.at(shooter).Health,
         "The late joiner received an obsolete vehicle or soldier state");
 }
 

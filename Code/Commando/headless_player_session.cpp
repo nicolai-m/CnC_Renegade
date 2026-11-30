@@ -282,13 +282,13 @@ void HeadlessPlayerSession::Introduce_Map_Objects(int recipient)
             Send_Building(index, recipient, NetworkObjectClass::BIT_RARE);
         }
     }
-    for (const auto &charge : Charges) {
-        Send_Charge(charge, recipient, NetworkObjectClass::BIT_CREATION);
-    }
     for (std::size_t index = 0; index < Vehicles.size(); ++index) {
         if (Vehicles[index].ObjectId != 0) {
             Send_Vehicle(index, recipient, NetworkObjectClass::BIT_CREATION);
         }
+    }
+    for (const auto &charge : Charges) {
+        Send_Charge(charge, recipient, NetworkObjectClass::BIT_CREATION);
     }
 }
 
@@ -685,20 +685,9 @@ bool HeadlessPlayerSession::Trace_Bullet(const Bullet &bullet, const Vector3 &en
     const LineSegClass ray(bullet.Position, end);
     const float terrain_fraction = terrain ? terrain->Fraction : 1.0f;
     const auto target = Cast_Soldiers(ray, bullet.Attack.ShooterObject, terrain_fraction);
-    CastResultStruct vehicle_hit;
-    vehicle_hit.Fraction = target ? target->Fraction : terrain_fraction;
-    std::optional<std::size_t> vehicle;
-    const auto &definitions = collision.Level().Vehicles();
-    for (std::size_t index = 0; index < Vehicles.size(); ++index) {
-        if (Vehicles[index].ObjectId != 0 && definitions[index].UsesVehiclePhysics &&
-            CollisionMath::Collide(ray, Simulation.Vehicle_Bounds(index), &vehicle_hit)) {
-            vehicle = index;
-            if (vehicle_hit.StartBad) {
-                break;
-            }
-        }
-    }
-    float charge_fraction = vehicle_hit.Fraction;
+    const float solid_fraction = target ? target->Fraction : terrain_fraction;
+    const auto vehicle = Cast_Vehicles(ray, solid_fraction);
+    float charge_fraction = vehicle ? vehicle->Fraction : solid_fraction;
     auto charge = Charges.end();
     for (auto it = Charges.begin(); it != Charges.end(); ++it) {
         CastResultStruct hit;
@@ -715,8 +704,10 @@ bool HeadlessPlayerSession::Trace_Bullet(const Bullet &bullet, const Vector3 &en
     }
     if (charge != Charges.end()) {
         // An attached charge must not shield its host from a shot.
-        const auto host = Peers.find(charge->AttachedPeer);
-        if (host != Peers.end() && host->second.Ready && host->second.SoldierObject == charge->AttachedObject) {
+        if (charge->AttachedVehicle) {
+            Apply_Vehicle_Damage(*charge->AttachedVehicle, bullet.Attack);
+        } else if (const auto host = Peers.find(charge->AttachedPeer);
+            host != Peers.end() && host->second.Ready && host->second.SoldierObject == charge->AttachedObject) {
             Apply_Soldier_Damage(host->first, host->second, bullet.Attack);
         }
         if (Apply_Charge_Damage(*charge, bullet.Attack)) {
@@ -725,7 +716,7 @@ bool HeadlessPlayerSession::Trace_Bullet(const Bullet &bullet, const Vector3 &en
         return true;
     }
     if (vehicle) {
-        Apply_Vehicle_Damage(*vehicle, bullet.Attack);
+        Apply_Vehicle_Damage(vehicle->Index, bullet.Attack);
         return true;
     }
     if (target) {
@@ -756,6 +747,25 @@ std::optional<HeadlessPlayerSession::SoldierIntersection> HeadlessPlayerSession:
             if (hit.StartBad) {
                 break;
             }
+        }
+    }
+    return intersection;
+}
+
+std::optional<HeadlessPlayerSession::VehicleIntersection> HeadlessPlayerSession::Cast_Vehicles(
+    const LineSegClass &ray, float limit, std::optional<std::size_t> ignored_vehicle) const
+{
+    CastResultStruct hit;
+    hit.Fraction = limit;
+    std::optional<VehicleIntersection> intersection;
+    const auto &definitions = Simulation.Map_Collision().Level().Vehicles();
+    for (std::size_t index = 0; index < Vehicles.size(); ++index) {
+        if (index != ignored_vehicle && Vehicles[index].ObjectId != 0 && definitions[index].UsesVehiclePhysics &&
+            CollisionMath::Collide(ray, Simulation.Vehicle_Bounds(index), &hit)) {
+            if (hit.StartBad) {
+                return VehicleIntersection{index, 0};
+            }
+            intersection = VehicleIntersection{index, hit.Fraction};
         }
     }
     return intersection;
@@ -976,7 +986,7 @@ void HeadlessPlayerSession::Throw_Charge(int owner, const Peer &peer,
     }
 }
 
-void HeadlessPlayerSession::Move_Charge(Charge &charge, float seconds)
+void HeadlessPlayerSession::Move_Charge(Charge &charge, float seconds, std::optional<std::size_t> owner_vehicle)
 {
     const auto &collision = Simulation.Map_Collision();
     const float acceleration = -Gravity * charge.Definition.GravityScale;
@@ -990,18 +1000,27 @@ void HeadlessPlayerSession::Move_Charge(Charge &charge, float seconds)
     }
 
     const LineSegClass ray(charge.Position, end);
-    const auto target = Cast_Soldiers(ray, charge.OwnerObject, surface ? surface->Fraction : 1.0f);
-    if (!surface && !target) {
+    const float terrain_fraction = surface ? surface->Fraction : 1.0f;
+    const auto target = Cast_Soldiers(ray, charge.OwnerObject, terrain_fraction);
+    const float target_fraction = target ? target->Fraction : terrain_fraction;
+    const auto vehicle = Cast_Vehicles(ray, target_fraction, owner_vehicle);
+    if (!surface && !target && !vehicle) {
         charge.Position = end;
         charge.Velocity.Z += acceleration * seconds;
         return;
     }
 
     // ProjectileClass stops just short of the contact plane.
-    ray.Compute_Point(0.99f * (target ? target->Fraction : surface->Fraction), &charge.Position);
+    ray.Compute_Point(0.99f * (vehicle ? vehicle->Fraction : target_fraction), &charge.Position);
     charge.Velocity.Set(0, 0, 0);
     charge.Stuck = true;
-    if (target) {
+    if (vehicle) {
+        const auto index = vehicle->Index;
+        charge.AttachedVehicle = index;
+        charge.AttachedObject = Vehicles[index].ObjectId;
+        Matrix3D::Inverse_Transform_Vector(Simulation.Vehicle_State(index).Transform, charge.Position,
+            &charge.AttachedOffset);
+    } else if (target) {
         const auto &peer = Peers.at(target->PeerId);
         charge.AttachedPeer = target->PeerId;
         charge.AttachedObject = peer.SoldierObject;
@@ -1066,7 +1085,8 @@ void HeadlessPlayerSession::Advance_Charges(double seconds, float movement_secon
         const bool remote = charge.Definition.Trigger == HeadlessChargeTrigger::Remote;
         if (owner == Peers.end() || (remote && owner->second.SoldierObject != charge.OwnerObject) ||
             (charge.AttachedPeer != 0 &&
-                (target == Peers.end() || target->second.SoldierObject != charge.AttachedObject))) {
+                (target == Peers.end() || target->second.SoldierObject != charge.AttachedObject)) ||
+            (charge.AttachedVehicle && Vehicles[*charge.AttachedVehicle].ObjectId != charge.AttachedObject)) {
             Send_Map_Object_Deletion(charge.ObjectId);
             return true;
         }
@@ -1076,7 +1096,7 @@ void HeadlessPlayerSession::Advance_Charges(double seconds, float movement_secon
         if (!charge.Stuck) {
             const double flight_time = charge.Definition.Trigger == HeadlessChargeTrigger::Timed ?
                 std::min<double>(movement_seconds, charge.TriggerRemaining) : movement_seconds;
-            Move_Charge(charge, static_cast<float>(flight_time));
+            Move_Charge(charge, static_cast<float>(flight_time), owner->second.Vehicle);
             if (charge.Position.Z < world_floor) {
                 Send_Map_Object_Deletion(charge.ObjectId);
                 return true;
@@ -1106,6 +1126,23 @@ void HeadlessPlayerSession::Advance_Charges(double seconds, float movement_secon
     }
 }
 
+void HeadlessPlayerSession::Update_Vehicle_Charges()
+{
+    Charges.erase(std::remove_if(Charges.begin(), Charges.end(), [&](Charge &charge) {
+        if (!charge.AttachedVehicle) {
+            return false;
+        }
+        const auto index = *charge.AttachedVehicle;
+        if (Vehicles[index].ObjectId != charge.AttachedObject) {
+            // The original discards attachments when the host disappears.
+            Send_Map_Object_Deletion(charge.ObjectId);
+            return true;
+        }
+        charge.Position = Simulation.Vehicle_State(index).Transform * charge.AttachedOffset;
+        return false;
+    }), Charges.end());
+}
+
 void HeadlessPlayerSession::Send_Explosion(int definition, const Vector3 &position, int owner)
 {
     cPacket event;
@@ -1127,7 +1164,7 @@ void HeadlessPlayerSession::Detonate_Charge(const Charge &charge)
 {
     const auto &blast = charge.Definition.Explosion;
     Send_Explosion(blast.Id, charge.Position, charge.OwnerObject);
-    Apply_Blast(blast, charge.Position, charge.OwnerObject, charge.Team, charge.AttachedPeer);
+    Apply_Blast(blast, charge.Position, charge.OwnerObject, charge.Team, charge.AttachedObject);
     if (charge.Building) {
         Apply_Building_Damage(*charge.Building, charge.StuckMCT,
             {charge.OwnerObject, charge.Team, blast.Damage, blast.Warhead});
@@ -1135,7 +1172,7 @@ void HeadlessPlayerSession::Detonate_Charge(const Charge &charge)
 }
 
 void HeadlessPlayerSession::Apply_Blast(const HeadlessExplosionDefinition &blast, const Vector3 &position, int owner,
-    int team, int attached_peer, int ejected_soldier)
+    int team, int forced_victim, int ejected_soldier)
 {
     if (blast.Radius <= 0 || !std::isfinite(blast.Radius) || !std::isfinite(blast.Damage)) {
         return;
@@ -1159,7 +1196,7 @@ void HeadlessPlayerSession::Apply_Blast(const HeadlessExplosionDefinition &blast
         }
         const auto &soldier = *Simulation.Find_Soldier(id);
         const auto bullseye = soldier.Position + Vector3(0, 0, peer.BullseyeHeight);
-        const float damage = id == attached_peer ? blast.Damage : damage_at(bullseye);
+        const float damage = peer.SoldierObject == forced_victim ? blast.Damage : damage_at(bullseye);
         if (damage != 0) {
             Apply_Soldier_Damage(id, peer, {owner, team, damage, blast.Warhead});
         }
@@ -1168,7 +1205,8 @@ void HeadlessPlayerSession::Apply_Blast(const HeadlessExplosionDefinition &blast
         if (Vehicles[index].ObjectId == 0) {
             continue;
         }
-        const float damage = damage_at(Simulation.Vehicle_State(index).Transform.Get_Translation());
+        const float damage = Vehicles[index].ObjectId == forced_victim ? blast.Damage :
+            damage_at(Simulation.Vehicle_State(index).Transform.Get_Translation());
         if (damage != 0) {
             Apply_Vehicle_Damage(index, {owner, team, damage, blast.Warhead});
         }
@@ -1236,7 +1274,7 @@ void HeadlessPlayerSession::Write_Charge_Rare(cPacket &packet, const Charge &cha
         packet.Add(charge.Building ? Buildings[*charge.Building].ObjectId : charge.AttachedObject);
         if (charge.AttachedObject != 0) {
             write_velocity(charge.AttachedOffset);
-            packet.Add(0); // Use the soldier's root bone.
+            packet.Add(0); // Attach to the host model's root.
         }
         packet.Add(false); // No animated static object attachment.
     }
@@ -1315,6 +1353,7 @@ void HeadlessPlayerSession::Advance(HeadlessSimulation::Clock::duration elapsed)
     }
     Detonate_Destroyed_Vehicles();
     Simulation.Advance(elapsed);
+    Update_Vehicle_Charges();
     Publish_Buildings();
     PublishElapsed += std::min(elapsed, std::chrono::duration_cast<Duration>(PublishInterval));
     if (PublishElapsed >= PublishInterval) {
