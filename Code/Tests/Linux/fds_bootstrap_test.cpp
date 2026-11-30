@@ -1654,6 +1654,7 @@ void Check_Vehicle_Transport(const HeadlessCollision &collision, const HeadlessJ
         pump([&] { return SecondJoinClient.VehicleDriver.at(vehicle) == driver; });
         ascend(14);
         pump([&] { return observer.Position.Z > 2.0f; });
+        const auto abandoned_pose = observer.Position;
         join.Disconnected(1);
         pump([&] { return SecondJoinClient.Deleted.count(driver) && !observer.Engine; });
         float descent_speed = 0;
@@ -1665,6 +1666,8 @@ void Check_Vehicle_Transport(const HeadlessCollision &collision, const HeadlessJ
         pump([&] { return observer.Position.Z < 0.42f && std::abs(observer.Velocity.Z) < 0.015f; });
         Check(descent_speed < -2 && observer.Position.Z > 0.18f && SecondJoinClient.VehicleDriver.at(vehicle) == -1,
             "Unpiloted aircraft failed to come down to the floor");
+        Check(observer.Position.X == abandoned_pose.X && observer.Position.Y == abandoned_pose.Y,
+            "Unpiloted aircraft drifted from its landing position");
         return;
     }
 

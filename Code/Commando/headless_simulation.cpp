@@ -277,9 +277,10 @@ void HeadlessSimulation::Tick_Aircraft(std::size_t index, Vehicle &aircraft)
         const float vertical_step = FlightVerticalAcceleration * TickSeconds;
         velocity.Z += std::clamp(FlightClimbSpeed * aircraft.Input.Z - velocity.Z, -vertical_step, vertical_step);
     } else {
-        velocity.Z = std::max(-FlightClimbSpeed, velocity.Z - Gravity * TickSeconds);
+        velocity.Set(0, 0, std::max(-FlightClimbSpeed, velocity.Z - Gravity * TickSeconds));
     }
 
+    bool landed = false;
     Vector3 motion = velocity * TickSeconds;
     for (int attempt = 0; attempt < MaxSlideContacts && motion.Length2() > MinMove * MinMove; ++attempt) {
         const auto hull = Vehicle_Box(index, pose);
@@ -298,15 +299,22 @@ void HeadlessSimulation::Tick_Aircraft(std::size_t index, Vehicle &aircraft)
             break;
         }
         pose.Set_Translation(pose.Get_Translation() + travel * motion);
+        if (!piloted) {
+            // Park against the first support instead of building lateral speed down a slope.
+            landed = true;
+            break;
+        }
         motion = (1.0f - travel) * (motion + toward * hit.Normal);
     }
 
     aircraft.Transform = pose;
     aircraft.Velocity = (pose.Get_Translation() - origin) / TickSeconds;
     aircraft.YawRate = turn / TickSeconds;
-    aircraft.Falling = !piloted && aircraft.Velocity.Z < -MinMove;
+    aircraft.Falling = !piloted && !landed && aircraft.Velocity.Z < -MinMove;
     if (piloted) {
         Soldiers.at(aircraft.Driver).State.Position = pose.Get_Translation();
+    } else if (!aircraft.Falling) {
+        aircraft.Velocity.Set(0, 0, 0);
     }
 }
 
