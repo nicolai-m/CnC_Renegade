@@ -36,7 +36,9 @@ public:
         Vector3 Velocity{0, 0, 0};
         float YawRate = 0;
         int Driver = 0;
-        Vector2 Input{0, 0}; // Throttle and left steering.
+        Vector3 Input{0, 0, 0}; // Forward, left and up in vehicle space.
+        float Steering = 0;
+        bool Falling = false;
     };
 
     explicit HeadlessSimulation(const HeadlessCollision &collision);
@@ -52,7 +54,7 @@ public:
     void Set_Soldier_Solid(int player_id, bool solid);
     const Vehicle &Vehicle_State(std::size_t index) const { return Vehicles[index].State; }
     void Set_Vehicle_Driver(std::size_t index, int player_id, const Vector3 &position);
-    void Set_Drive_Input(std::size_t index, const Vector2 &input);
+    void Set_Vehicle_Input(std::size_t index, const Vector3 &input, float turn = 0);
     std::optional<Vector3> Find_Vehicle_Exit(std::size_t index) const;
     void Advance(Clock::duration elapsed);
 
@@ -74,8 +76,10 @@ private:
     OBBoxClass Vehicle_Box(std::size_t index, const Matrix3D &pose) const;
     CastResultStruct Sweep_Actors(const OBBoxClass &box, const Vector3 &move,
         std::optional<std::size_t> driver_vehicle = std::nullopt) const;
-    CastResultStruct Sweep_Soldier(const Vector3 &feet, const Vector3 &move) const;
+    CastResultStruct Sweep_Solid(const OBBoxClass &box, const Vector3 &move, unsigned mask,
+        std::optional<std::size_t> driver_vehicle = std::nullopt) const;
     std::optional<Matrix3D> Find_Vehicle_Ground(std::size_t index, Matrix3D pose, float drop) const;
+    void Tick_Aircraft(std::size_t index, Vehicle &aircraft);
     void Tick_Vehicle(std::size_t index, VehicleActor &actor);
     std::optional<Vector3> Find_Stand_Position(const Vector3 &position, float drop) const;
     void Slide_Soldier(Soldier &soldier, Vector3 move) const;

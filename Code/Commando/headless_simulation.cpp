@@ -36,6 +36,12 @@ constexpr float VehicleBraking = 12.0f;
 constexpr float WheeledTurnRate = 1.65f;
 constexpr float TrackedTurnRate = 1.35f;
 constexpr float FullSteeringSpeed = 4.0f;
+constexpr float FlightSpeed = 22.0f;
+constexpr float FlightClimbSpeed = 7.0f;
+constexpr float FlightAcceleration = 15.0f;
+constexpr float FlightVerticalAcceleration = 13.0f;
+constexpr float FlightTurnRate = 1.8f;
+constexpr float AircraftLandingProbe = 0.22f;
 
 OBBoxClass Oriented(const AABoxClass &box)
 {
@@ -46,6 +52,19 @@ float Travel_Fraction(const Vector3 &move, float fraction, const Vector3 &normal
 {
     const float toward = -Vector3::Dot_Product(move, normal);
     return toward > MinMove ? std::max(0.0f, fraction - clearance / toward) : 0.0f;
+}
+
+Vector3 Limit_Aircraft_Motion(const HeadlessLevel::Bounds &world, const OBBoxClass &hull, Vector3 motion)
+{
+    Vector3 extent;
+    hull.Compute_Axis_Aligned_Extent(&extent);
+    const Vector3 low = world.Center - world.Extent + extent - hull.Center;
+    const Vector3 high = world.Center + world.Extent - extent - hull.Center;
+    for (int axis = 0; axis < 3; ++axis) {
+        // An authored hull partly outside the bounds can still move back in.
+        motion[axis] = std::clamp(motion[axis], std::min(0.0f, low[axis]), std::max(0.0f, high[axis]));
+    }
+    return motion;
 }
 
 } // namespace
@@ -132,15 +151,19 @@ void HeadlessSimulation::Set_Vehicle_Driver(std::size_t index, int player_id, co
     soldier.VerticalSpeed = 0;
     soldier.Seated = seated;
     vehicle.State.Driver = player_id;
-    vehicle.State.Input.Set(0, 0);
+    vehicle.State.Input.Set(0, 0, 0);
+    vehicle.State.Steering = 0;
     vehicle.State.Velocity.Set(0, 0, 0);
     vehicle.State.YawRate = 0;
+    vehicle.State.Falling = !seated && Collision.get().Level().Vehicles()[index].Aircraft;
     vehicle.Speed = 0;
 }
 
-void HeadlessSimulation::Set_Drive_Input(std::size_t index, const Vector2 &input)
+void HeadlessSimulation::Set_Vehicle_Input(std::size_t index, const Vector3 &input, float turn)
 {
-    Vehicles[index].State.Input = input;
+    auto &control = Vehicles[index].State;
+    control.Input = Collision.get().Level().Vehicles()[index].Aircraft ? input : Vector3(input.X, 0, 0);
+    control.Steering = turn;
 }
 
 OBBoxClass HeadlessSimulation::Vehicle_Box(std::size_t index, const Matrix3D &pose) const
@@ -176,11 +199,11 @@ CastResultStruct HeadlessSimulation::Sweep_Actors(const OBBoxClass &box, const V
     return contact;
 }
 
-CastResultStruct HeadlessSimulation::Sweep_Soldier(const Vector3 &feet, const Vector3 &move) const
+CastResultStruct HeadlessSimulation::Sweep_Solid(const OBBoxClass &box, const Vector3 &move, unsigned mask,
+    std::optional<std::size_t> driver_vehicle) const
 {
-    const auto bounds = Soldier_Bounds(feet);
-    auto contact = Sweep_Actors(Oriented(bounds), move);
-    if (const auto surface = Collision.get().Sweep_Box(bounds, move, COLLISION_TYPE_PHYSICAL);
+    auto contact = Sweep_Actors(box, move, driver_vehicle);
+    if (const auto surface = Collision.get().Sweep_Box(box, move, mask);
         surface && !contact.StartBad && (surface->StartsInside || surface->Fraction <= contact.Fraction)) {
         contact.StartBad = surface->StartsInside;
         contact.Fraction = surface->Fraction;
@@ -192,10 +215,18 @@ CastResultStruct HeadlessSimulation::Sweep_Soldier(const Vector3 &feet, const Ve
 std::optional<Vector3> HeadlessSimulation::Find_Vehicle_Exit(std::size_t index) const
 {
     const auto &collision = Collision.get();
-    const auto &pose = Vehicles[index].State.Transform;
+    const auto &definition = collision.Level().Vehicles()[index];
+    const auto &vehicle = Vehicles[index].State;
+    const auto &pose = vehicle.Transform;
+    if (definition.Aircraft && (vehicle.Falling || vehicle.Velocity.Length2() > 1.0f ||
+        !Find_Vehicle_Ground(index, pose, AircraftLandingProbe))) {
+        return std::nullopt;
+    }
     const Vector3 eye(0, 0, 0.8f);
-    for (const auto &offset : collision.Level().Vehicles()[index].Exits) {
-        const auto feet = Find_Stand_Position(pose * offset + Vector3(0, 0, 0.5f), 2.0f);
+    // Orca exit markers sit below their model origin, even when on level ground.
+    const Vector3 lift(0, 0, definition.Aircraft ? 1.25f : 0.5f);
+    for (const auto &offset : definition.Exits) {
+        const auto feet = Find_Stand_Position(pose * offset + lift, 2.0f);
         if (feet && !Sweep_Actors(Oriented(Soldier_Bounds(*feet)), Still).StartBad &&
             !collision.Cast_Ray(pose.Get_Translation() + eye, *feet + eye, COLLISION_TYPE_PHYSICAL)) {
             return feet;
@@ -214,18 +245,88 @@ std::optional<Matrix3D> HeadlessSimulation::Find_Vehicle_Ground(std::size_t inde
     return pose;
 }
 
+void HeadlessSimulation::Tick_Aircraft(std::size_t index, Vehicle &aircraft)
+{
+    const bool piloted = aircraft.Driver != 0;
+    if (!piloted && !aircraft.Falling) {
+        return;
+    }
+    const auto &world = Collision.get().Level().World_Bounds();
+    const auto origin = aircraft.Transform.Get_Translation();
+    auto pose = aircraft.Transform;
+    float turn = aircraft.Steering * FlightTurnRate * TickSeconds;
+    if (turn != 0) {
+        pose.In_Place_Pre_Rotate_Z(turn);
+        if (Sweep_Solid(Vehicle_Box(index, pose), Still, VehicleMask, index).StartBad) {
+            pose = aircraft.Transform;
+            turn = 0;
+        }
+    }
+
+    auto velocity = aircraft.Velocity;
+    if (piloted) {
+        const float yaw = pose.Get_Z_Rotation();
+        const Vector3 forward(std::cos(yaw), std::sin(yaw), 0);
+        const Vector3 left(-forward.Y, forward.X, 0);
+        const auto horizontal_target = FlightSpeed * (aircraft.Input.X * forward + aircraft.Input.Y * left);
+        const auto change = horizontal_target - Vector3(velocity.X, velocity.Y, 0);
+        const float distance = change.Length();
+        if (distance > 0) {
+            velocity += change * std::min(1.0f, FlightAcceleration * TickSeconds / distance);
+        }
+        const float vertical_step = FlightVerticalAcceleration * TickSeconds;
+        velocity.Z += std::clamp(FlightClimbSpeed * aircraft.Input.Z - velocity.Z, -vertical_step, vertical_step);
+    } else {
+        velocity.Z = std::max(-FlightClimbSpeed, velocity.Z - Gravity * TickSeconds);
+    }
+
+    Vector3 motion = velocity * TickSeconds;
+    for (int attempt = 0; attempt < MaxSlideContacts && motion.Length2() > MinMove * MinMove; ++attempt) {
+        const auto hull = Vehicle_Box(index, pose);
+        motion = Limit_Aircraft_Motion(world, hull, motion);
+        const auto hit = Sweep_Solid(hull, motion, VehicleMask, index);
+        if (hit.StartBad) {
+            break;
+        }
+        if (hit.Fraction >= 1.0f) {
+            pose.Set_Translation(pose.Get_Translation() + motion);
+            break;
+        }
+        const float travel = Travel_Fraction(motion, hit.Fraction, hit.Normal, VehicleClearance);
+        const float toward = -Vector3::Dot_Product(motion, hit.Normal);
+        if (toward <= MinMove) {
+            break;
+        }
+        pose.Set_Translation(pose.Get_Translation() + travel * motion);
+        motion = (1.0f - travel) * (motion + toward * hit.Normal);
+    }
+
+    aircraft.Transform = pose;
+    aircraft.Velocity = (pose.Get_Translation() - origin) / TickSeconds;
+    aircraft.YawRate = turn / TickSeconds;
+    aircraft.Falling = !piloted && aircraft.Velocity.Z < -MinMove;
+    if (piloted) {
+        Soldiers.at(aircraft.Driver).State.Position = pose.Get_Translation();
+    }
+}
+
 void HeadlessSimulation::Tick_Vehicle(std::size_t index, VehicleActor &actor)
 {
     auto &vehicle = actor.State;
+    const auto &collision = Collision.get();
+    const auto &definition = collision.Level().Vehicles()[index];
+    if (definition.Aircraft) {
+        Tick_Aircraft(index, vehicle);
+        return;
+    }
     vehicle.Velocity.Set(0, 0, 0);
     vehicle.YawRate = 0;
-    if (vehicle.Driver == 0 || (vehicle.Input == Vector2(0, 0) && actor.Speed == 0)) {
+    if (vehicle.Driver == 0 || (vehicle.Input.X == 0 && vehicle.Steering == 0 && actor.Speed == 0)) {
         return;
     }
 
     auto &soldier = Soldiers.at(vehicle.Driver).State;
-    const auto &collision = Collision.get();
-    const bool tracked = collision.Level().Vehicles()[index].Tracked;
+    const bool tracked = definition.Tracked;
     if (!actor.Settled) {
         auto ground = Find_Vehicle_Ground(index, vehicle.Transform, VehicleGroundDrop);
         if (!ground) {
@@ -249,7 +350,7 @@ void HeadlessSimulation::Tick_Vehicle(std::size_t index, VehicleActor &actor)
     const float speed_step = (braking ? VehicleBraking : VehicleAcceleration) * TickSeconds;
     actor.Speed += std::clamp(target_speed - actor.Speed, -speed_step, speed_step);
     const float steering_scale = tracked ? 1.0f : std::clamp(actor.Speed / FullSteeringSpeed, -1.0f, 1.0f);
-    float turn = vehicle.Input.Y * steering_scale * (tracked ? TrackedTurnRate : WheeledTurnRate) * TickSeconds;
+    float turn = vehicle.Steering * steering_scale * (tracked ? TrackedTurnRate : WheeledTurnRate) * TickSeconds;
 
     const Vector3 lift(0, 0, VehicleStepHeight);
     const auto ceiling = collision.Sweep_Box(Vehicle_Box(index, vehicle.Transform), lift, VehicleMask);
@@ -326,7 +427,7 @@ std::optional<Vector3> HeadlessSimulation::Find_Stand_Position(const Vector3 &po
 void HeadlessSimulation::Slide_Soldier(Soldier &soldier, Vector3 move) const
 {
     for (int contact = 0; contact < MaxSlideContacts && move.Length2() > MinMove * MinMove; ++contact) {
-        const auto hit = Sweep_Soldier(soldier.Position, move);
+        const auto hit = Sweep_Solid(Oriented(Soldier_Bounds(soldier.Position)), move, COLLISION_TYPE_PHYSICAL);
         if (hit.StartBad) {
             return;
         }
@@ -362,7 +463,8 @@ void HeadlessSimulation::Tick()
         const Vector3 velocity(actor.MoveInput.X * MoveSpeed, actor.MoveInput.Y * MoveSpeed, actor.VerticalSpeed);
         Slide_Soldier(soldier, TickSeconds * velocity);
 
-        const auto ground = Sweep_Soldier(soldier.Position, Vector3(0, 0, -GroundProbeDistance));
+        const auto ground = Sweep_Solid(Oriented(Soldier_Bounds(soldier.Position)),
+            Vector3(0, 0, -GroundProbeDistance), COLLISION_TYPE_PHYSICAL);
         soldier.Grounded = !ground.StartBad && ground.Fraction < 1.0f && ground.Normal.Z >= WalkableNormalZ;
         if (soldier.Grounded) {
             soldier.Position.Z -= std::max(0.0f, GroundProbeDistance * ground.Fraction - ContactClearance);

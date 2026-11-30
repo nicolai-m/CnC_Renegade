@@ -438,8 +438,9 @@ bool HeadlessPlayerSession::Read_Control(cPacket &packet, int peer_id, Peer &pee
         return true;
     }
     if (peer.Vehicle) {
-        Simulation.Set_Drive_Input(*peer.Vehicle,
-            Vector2(analog[ControlClass::ANALOG_MOVE_FORWARD], analog[ControlClass::ANALOG_TURN_LEFT]));
+        Simulation.Set_Vehicle_Input(*peer.Vehicle, Vector3(analog[ControlClass::ANALOG_MOVE_FORWARD],
+            analog[ControlClass::ANALOG_MOVE_LEFT], analog[ControlClass::ANALOG_MOVE_UP]),
+            analog[ControlClass::ANALOG_TURN_LEFT]);
         peer.Target = Simulation.Vehicle_State(*peer.Vehicle).Transform.Get_Translation() + relative_target;
         peer.InputRemaining = InputTimeout;
         return true;
@@ -522,6 +523,7 @@ bool HeadlessPlayerSession::Use_Vehicle(int peer_id, Peer &peer)
         peer.DetonateRemoteCharges = false;
         peer.InputRemaining = {};
         vehicle.PlayerType = soldier.PlayerType;
+        vehicle.PublishAircraftLanding = false;
         peer.Target = position + state.Transform.Get_X_Vector();
         Simulation.Set_Vehicle_Driver(index, peer_id, position);
         Broadcast_Vehicle(index, NetworkObjectClass::BIT_RARE);
@@ -546,6 +548,7 @@ bool HeadlessPlayerSession::Release_Driver(Peer &peer, bool require_exit)
     peer.InputRemaining = {};
     peer.Target = feet + Vector3(peer.Forward.X, peer.Forward.Y, SoldierEyeHeight);
     Simulation.Set_Vehicle_Driver(index, 0, feet);
+    Vehicles[index].PublishAircraftLanding = Simulation.Vehicle_State(index).Falling;
     Broadcast_Vehicle(index, NetworkObjectClass::BIT_RARE);
     return true;
 }
@@ -1195,7 +1198,7 @@ void HeadlessPlayerSession::Advance(HeadlessSimulation::Clock::duration elapsed)
                 peer.MoveAxes.Set(0, 0);
                 peer.FireControls = 0;
                 if (peer.Vehicle) {
-                    Simulation.Set_Drive_Input(*peer.Vehicle, Vector2(0, 0));
+                    Simulation.Set_Vehicle_Input(*peer.Vehicle, Vector3(0, 0, 0));
                 } else {
                     Simulation.Set_Move_Input(id, peer.MoveAxes);
                 }
@@ -1208,8 +1211,13 @@ void HeadlessPlayerSession::Advance(HeadlessSimulation::Clock::duration elapsed)
     if (PublishElapsed >= PublishInterval) {
         PublishElapsed -= PublishInterval;
         for (std::size_t index = 0; index < Vehicles.size(); ++index) {
-            if (Simulation.Vehicle_State(index).Driver != 0) {
+            const auto &state = Simulation.Vehicle_State(index);
+            if (state.Driver != 0 || state.Falling) {
                 Broadcast_Vehicle(index, NetworkObjectClass::BIT_FREQUENT);
+            } else if (std::exchange(Vehicles[index].PublishAircraftLanding, false)) {
+                // Finish the unreliable motion stream as well as reliably publishing the parked pose.
+                Broadcast_Vehicle(index, NetworkObjectClass::BIT_FREQUENT);
+                Broadcast_Vehicle(index, NetworkObjectClass::BIT_RARE);
             }
         }
         for (auto &[id, peer] : Peers) {
@@ -1301,7 +1309,7 @@ void HeadlessPlayerSession::Send_Vehicle(std::size_t index, int recipient, BYTE 
     }
     packet.Add(false); // DriverIsGunner override.
     const auto target = driver ? driver->Target : position + state.Transform.Get_X_Vector();
-    Write_Smart_Frequent(packet, target, 0, Vector2(state.Input.X, 0), state.Input.Y);
+    Write_Smart_Frequent(packet, target, 0, state.Input, state.Steering);
     Connection.Send_Packet_To_Individual(packet, recipient,
         dirty == NetworkObjectClass::BIT_FREQUENT ? SEND_UNRELIABLE : SEND_RELIABLE);
 }
@@ -1370,8 +1378,8 @@ void HeadlessPlayerSession::Write_Frequent(cPacket &packet, int peer_id, const P
     const auto &soldier = *Simulation.Find_Soldier(peer_id);
     packet.Add(peer.Vehicle.has_value());
     if (peer.Vehicle) {
-        const auto &drive = Simulation.Vehicle_State(*peer.Vehicle).Input;
-        Write_Smart_Frequent(packet, peer.Target, 0, Vector2(drive.X, 0), drive.Y);
+        const auto &vehicle = Simulation.Vehicle_State(*peer.Vehicle);
+        Write_Smart_Frequent(packet, peer.Target, 0, vehicle.Input, vehicle.Steering);
         return;
     }
     packet.Add(peer.WeaponSlot != 0);
@@ -1403,16 +1411,16 @@ void HeadlessPlayerSession::Write_Frequent(cPacket &packet, int peer_id, const P
         packet.Add(soldier.Velocity.Z);
     }
     packet.Add(false); // Special damage.
-    Write_Smart_Frequent(packet, peer.Target, fire_controls, peer.MoveAxes);
+    Write_Smart_Frequent(packet, peer.Target, fire_controls, Vector3(peer.MoveAxes.X, peer.MoveAxes.Y, 0));
 }
 
 void HeadlessPlayerSession::Write_Smart_Frequent(cPacket &packet, const Vector3 &target, ULONG controls,
-    const Vector2 &move, float turn)
+    const Vector3 &move, float turn)
 {
     packet.Add(false); // Attached to a host bone.
     Write_Position(packet, target);
     packet.Add_Bits(controls, ControlClass::NUM_BOOLEAN_CONTINUOUS);
-    const float analog[] = {move.X, move.Y, 0, turn};
+    const float analog[] = {move.X, move.Y, move.Z, turn};
     for (const auto value : analog) {
         ULONG bits;
         AnalogEncoder.Scale(value, bits);

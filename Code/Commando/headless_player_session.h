@@ -137,6 +137,7 @@ private:
     struct VehicleState {
         int ObjectId;
         int PlayerType;
+        bool PublishAircraftLanding = false;
     };
 
     bool Read_Control(cPacket &packet, int peer_id, Peer &peer);
@@ -170,7 +171,7 @@ private:
     void Write_Defense(cPacket &packet, float health, float shield, unsigned shield_type);
     void Write_Occasional(cPacket &packet, const Peer &peer);
     void Write_Frequent(cPacket &packet, int peer_id, const Peer &peer);
-    void Write_Smart_Frequent(cPacket &packet, const Vector3 &target, ULONG controls, const Vector2 &move,
+    void Write_Smart_Frequent(cPacket &packet, const Vector3 &target, ULONG controls, const Vector3 &move,
         float turn = 0);
     void Publish_Player(int peer_id, Peer &peer);
     void Send_Building(std::size_t index, int recipient, BYTE dirty);

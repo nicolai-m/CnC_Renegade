@@ -224,15 +224,18 @@ std::string Collision_Data(uint32 last_vertex = 2, bool with_vehicle = false)
             parts(W3D_CHUNK_HLOD_AGGREGATE_ARRAY, with_vehicle ? 6 : 4, aggregates)) + vehicle_geometry;
 }
 
+enum class VehicleFixture { None, Ground, Traffic, Flight };
+
 std::string Dynamic_Data(float spawn_y = 2, bool with_buildings = false, float gdi_spawn_x = 6,
-    bool with_vehicle = false, bool with_traffic = false)
+    VehicleFixture vehicle_fixture = VehicleFixture::None)
 {
     auto spawner = [](sint32 id, sint32 definition, float x, float y) {
         const std::array<float, 12> transform{1, 0, 0, x, 0, 1, 0, y, 0, 0, 1, 3};
         return Chunk(1014991133, Chunk(1014991054,
             Micro(1, id) + Micro(2, transform) + Micro(3, definition) + Micro(6, uint8{1}), false));
     };
-    const auto spawners = Chunk(916991657, spawner(10, 100, -6, with_vehicle && !with_traffic ? 1.15f : spawn_y) +
+    const bool solitary_vehicle = vehicle_fixture == VehicleFixture::Ground || vehicle_fixture == VehicleFixture::Flight;
+    const auto spawners = Chunk(916991657, spawner(10, 100, -6, solitary_vehicle ? 1.15f : spawn_y) +
         spawner(20, 200, gdi_spawn_x, spawn_y));
     auto building = [](sint32 preset, sint32 id, std::array<float, 3> position, float health) {
         const std::array<float, 4> sphere{position[0], position[1], position[2], 5.0f};
@@ -254,16 +257,16 @@ std::string Dynamic_Data(float spawn_y = 2, bool with_buildings = false, float g
             Chunk(207011214, Micro(1, sint32{PLAYERTYPE_NEUTRAL}), false) +
             Chunk(910991146, Micro(10, pointer), false) +
             Chunk(914991020, Micro(3, 125.0f) + Micro(6, 50.0f) + Micro(8, sint32{23}), false)));
-        const std::array<float, 12> transform{1, 0, 0, x, 0, 1, 0, 2, 0, 0, 1, 0.25f};
+        const std::array<float, 12> transform{1, 0, 0, x, 0, 1, 0, 2, 0, 0, 1, preset == 311 ? 0.33f : 0.25f};
         const auto physical = Chunk(0x00100100, Bytes(pointer + uint32{0x28}), false) + Chunk(0x00100101,
             Chunk(0x00660055, Micro(2, pointer), false) + Chunk(0x00660056,
                 Chunk(0x10000, Chunk(0x00555040, Micro(1, "TEST_CAR") + Micro(2, transform), false))));
         physics += Chunk(0x890101, Chunk(preset == 311 ? 0x2010f : 0x2010a, physical));
     };
-    if (with_vehicle) {
-        place_vehicle(0x10203040, 310, -7.02f);
+    if (vehicle_fixture != VehicleFixture::None) {
+        place_vehicle(0x10203040, vehicle_fixture == VehicleFixture::Flight ? 311 : 310, -7.02f);
     }
-    if (with_traffic) {
+    if (vehicle_fixture == VehicleFixture::Traffic) {
         place_vehicle(0x10203140, 310, -5.0f);
         place_vehicle(0x10203240, 311, -8.85f);
     }
@@ -466,16 +469,15 @@ std::string Definitions(bool with_repair_weapon = false)
         Chunk(0317001525, Micro(3, 0.0f) + Micro(4, 0.0f), false)));
     const std::array<float, 15> entry_zone{1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1.4f, 1.1f, 1.0f};
     const std::array<float, 12> exit_transform{1, 0, 0, 0.5f, 0, 1, 0, -0.65f, 0, 0, 1, 0};
-    const auto vehicle = Chunk(CHUNKID_GAME_OBJECT_DEF_VEHICLE, Chunk(0x00100101,
-        Chunk(0x100, Micro(1, sint32{310}), false) +
-        Chunk(930991657, Micro(1, sint32{0}) + Micro(32, sint32{2}), false) +
-        Chunk(0x11051106, Micro(1, sint32{8}) + Micro(2, entry_zone), false) +
-        Chunk(0x11051106, Micro(1, sint32{9}) + Micro(4, exit_transform), false)));
-    const auto aircraft = Chunk(CHUNKID_GAME_OBJECT_DEF_VEHICLE, Chunk(0x00100101,
-        Chunk(0x100, Micro(1, sint32{311}), false) +
-        Chunk(930991657, Micro(1, sint32{3}) + Micro(32, sint32{2}), false)));
+    const auto vehicle = [&](sint32 preset, sint32 type) {
+        return Chunk(CHUNKID_GAME_OBJECT_DEF_VEHICLE, Chunk(0x00100101,
+            Chunk(0x100, Micro(1, preset), false) +
+            Chunk(930991657, Micro(1, type) + Micro(32, sint32{2}), false) +
+            Chunk(0x11051106, Micro(1, sint32{8}) + Micro(2, entry_zone), false) +
+            Chunk(0x11051106, Micro(1, sint32{9}) + Micro(4, exit_transform), false)));
+    };
     return Chunk(CHUNKID_SAVELOAD_DEFMGR, Chunk(0x101,
-        definition(100, PLAYERTYPE_NOD) + definition(200, PLAYERTYPE_GDI) + vehicle + aircraft +
+        definition(100, PLAYERTYPE_NOD) + definition(200, PLAYERTYPE_GDI) + vehicle(310, 0) + vehicle(311, 3) +
         building(300, "plant") + building(301, "base") + terminal +
         soldier(400, "CnC_Nod_Minigunner_0", 500) + soldier(401, "CnC_GDI_MiniGunner_0", 501) +
         soldier(402, "CnC_Nod_Engineer_0", 500, 624) + soldier(403, "CnC_GDI_Engineer_0", 501, 624) +
@@ -673,7 +675,8 @@ void Receive_Movement_Snapshot(cPacket &packet)
 
 void Write_Movement(cPacket &packet, int control_object, int owner, int soldier, const Vector3 &target,
     float position_extent = 21.0f, unsigned position_bits = 8, ULONG buttons = 0,
-    ULONG continuous = 0, bool moving = true, ULONG turn = 128, bool reverse = false)
+    ULONG continuous = 0, bool moving = true, ULONG turn = 128, bool reverse = false,
+    ULONG lift = 128, ULONG strafe = 128)
 {
     packet.Add(control_object);
     packet.Add(static_cast<BYTE>(owner ? 15 : 1));
@@ -689,8 +692,8 @@ void Write_Movement(cPacket &packet, int control_object, int owner, int soldier,
     packet.Add_Bits(buttons, ControlClass::NUM_BOOLEAN_ONE_TIME);
     packet.Add_Bits(continuous, ControlClass::NUM_BOOLEAN_CONTINUOUS);
     packet.Add_Bits(moving ? (reverse ? 0 : 255) : 128, 8); // Forward input.
-    packet.Add_Bits(128, 8); // Neutral strafe.
-    packet.Add_Bits(128, 8); // Neutral vertical input.
+    packet.Add_Bits(strafe, 8);
+    packet.Add_Bits(lift, 8);
     packet.Add_Bits(turn, 8);
     packet.Add(false); // Sniping.
     packet.Add(true); // Optional checksum follows.
@@ -858,6 +861,7 @@ struct Join_Client_State {
         float Yaw;
         float YawRate;
         bool Engine;
+        ULONG Axes;
     };
     std::map<int, VehicleFrame> VehicleFrames;
     std::set<int> SeatedSoldiers;
@@ -1057,7 +1061,7 @@ void Read_Soldier_Frequent(cPacket &packet, Join_Client_State &client, int objec
         ULONG controls, analog;
         packet.Get_Bits(controls, ControlClass::NUM_BOOLEAN_CONTINUOUS);
         packet.Get_Bits(analog, 32);
-        Check(controls == 0 && (analog & 0x00ffff00u) == 0x00808000u, "Mounted soldier exported infantry controls");
+        Check(controls == 0, "Mounted soldier exported infantry weapons");
         return;
     }
     client.SeatedSoldiers.erase(object);
@@ -1114,14 +1118,13 @@ void Read_Vehicle_Frequent(cPacket &packet, Join_Client_State &client, int objec
     const float pitch_rate = scaled(12, 20);
     Check(std::abs(roll_rate) < 0.01f && std::abs(pitch_rate) < 0.01f, "Unexpected vehicle pitch or roll");
     frame.YawRate = scaled(12, 20);
-    client.VehicleFrames[object] = frame;
     Check(!Field<bool>(packet) && !Field<bool>(packet), "Unexpected vehicle gunner override or host bone");
     Read_Join_Position(packet, client.MapCRC);
     ULONG bits;
     packet.Get_Bits(bits, ControlClass::NUM_BOOLEAN_CONTINUOUS);
     Check(bits == 0, "Unexpected vehicle weapon controls");
-    packet.Get_Bits(bits, 32);
-    Check((bits & 0x00ffff00u) == 0x00808000u, "Unexpected vehicle strafe or lift");
+    packet.Get_Bits(frame.Axes, 32);
+    client.VehicleFrames[object] = frame;
 }
 
 void Read_Vehicle(cPacket &packet, Join_Client_State &client, int object)
@@ -1363,7 +1366,7 @@ void Receive_Join_Packet(cPacket &packet, Join_Client_State &client)
         break;
     case 1000: { // GameObj with factory data and all update tiers.
         const int preset = Field<int>(packet);
-        if (preset == 310) {
+        if (preset == 310 || preset == 311) {
             Check(!deleting && !client.VehicleDriver.count(object), "Invalid vehicle creation");
             const auto position = Read_Join_Position(packet, client.MapCRC);
             const float yaw = Field<float>(packet);
@@ -1529,7 +1532,7 @@ void Send_Loading(cConnection &client, int id_offset, bool loading)
     client.Send_Packet_To_Individual(packet, SERVER_RHOST_ID, SEND_RELIABLE);
 }
 
-void Check_Vehicle_Driving(const HeadlessCollision &collision, const HeadlessJoinData &data)
+void Check_Vehicle_Transport(const HeadlessCollision &collision, const HeadlessJoinData &data)
 {
     Check(collision.Vehicle_Hull(0).Extent == Vector3(0.55f, 0.28f, 0.45f),
         "Vehicle simulation did not use the W3D WorldBox");
@@ -1581,12 +1584,13 @@ void Check_Vehicle_Driving(const HeadlessCollision &collision, const HeadlessJoi
     const int vehicle = FirstJoinClient.VehicleDriver.begin()->first;
     constexpr ULONG action = 1u << ControlClass::BOOLEAN_ACTION;
     const auto send_control = [&](cConnection &client, int soldier, bool create, ULONG buttons,
-                                  bool throttle = false, ULONG turn = 128, bool reverse = false) {
+                                  bool throttle = false, ULONG turn = 128, bool reverse = false,
+                                  ULONG lift = 128, ULONG strafe = 128) {
         const int peer = client.Get_Local_Id();
         const int before = received;
         cPacket packet;
         Write_Movement(packet, FirstControlObject + (peer - 1) * 100000, create ? peer : 0, soldier,
-            {0, -8, 1.62f}, 21.0f, 8, buttons, 0, throttle, turn, reverse);
+            {0, -8, 1.62f}, 21.0f, 8, buttons, 0, throttle, turn, reverse, lift, strafe);
         client.Send_Packet_To_Individual(packet, SERVER_RHOST_ID, create ? SEND_RELIABLE : SEND_UNRELIABLE);
         pump([&] { return received > before; });
         session.Advance(50ms);
@@ -1601,6 +1605,69 @@ void Check_Vehicle_Driving(const HeadlessCollision &collision, const HeadlessJoi
         SecondJoinClient.VehicleDriver.at(vehicle) == driver; });
     Check(observer.Engine && observer.Position == start, "Entering should enable the engine at the parked position");
 
+    if (collision.Level().Vehicles().front().Aircraft) {
+        const auto ascend = [&](int samples) {
+            for (int i = 0; i < samples; ++i) {
+                send_control(first, driver, false, 0, false, 128, false, 255);
+            }
+        };
+        ascend(12);
+        pump([&] { return observer.Position.Z > start.Z + 1.5f && observer.Velocity.Z > 2; });
+        Check((observer.Axes & 0x0000ff00u) == 0x0000ff00u, "The original vertical axis was not replicated");
+        send_control(first, driver, false, action);
+        Check(SecondJoinClient.VehicleDriver.at(vehicle) == driver, "Midair exit was accepted");
+
+        ascend(76);
+        pump([&] { return observer.Position.Z > 19.1f && std::abs(observer.Velocity.Z) < 0.015f; });
+        Check(observer.Position.Z < 19.53f, "Aircraft hull exceeded the world ceiling");
+        const float hover_height = observer.Position.Z;
+        for (int i = 0; i < 5; ++i) {
+            send_control(first, driver, false, 0, true, 180, true, 128, 0);
+        }
+        pump([&] { return observer.Yaw > 0.12f && observer.Velocity.Y < -1.0f; });
+        Check((observer.Axes & 0x00ff0000u) == 0, "Aircraft strafe was not replicated");
+        for (int i = 0; i < 15; ++i) {
+            session.Advance(100ms);
+        }
+        pump([&] { return observer.Velocity.Length2() < 0.0005f && std::abs(observer.YawRate) < 0.015f; });
+        Check(observer.Position.X < start.X - 0.35f && observer.Position.Y < start.Y - 0.35f &&
+            observer.Position.Z == hover_height && SecondJoinClient.VehicleDriver.at(vehicle) == driver,
+            "Aircraft did not strafe, hover on input timeout, or retain its occupant during flight");
+
+        Connect_Join_Client(late, u"Late", u"testpass", JoinKey, Receive_Late_Join);
+        pump([&] { return LateJoinClient.OptionsTime.has_value(); });
+        Send_Bio(late, u"Late", PLAYERTYPE_NOD, 1, "C&C_Test.mix");
+        pump([&] { return LateJoinClient.GameDataTime && LateJoinClient.VehicleDriver.count(vehicle); });
+        Check(LateJoinClient.SeatedSoldiers.count(driver) && LateJoinClient.VehicleDriver.at(vehicle) == driver &&
+            LateJoinClient.VehicleFrames.at(vehicle).Position == observer.Position,
+            "Late join missed the airborne position or the seated pilot");
+
+        for (int i = 0; i < 75; ++i) {
+            send_control(first, driver, false, 0, false, 128, false, 0);
+        }
+        pump([&] { return observer.Position.Z < 0.42f && std::abs(observer.Velocity.Z) < 0.015f; });
+        Check(observer.Position.Z > 0.18f, "Aircraft crossed the ground while landing");
+        send_control(first, driver, false, action);
+        pump([&] { return SecondJoinClient.VehicleDriver.at(vehicle) == -1 && !observer.Engine; });
+        session.Advance(100ms);
+        send_control(first, driver, false, action);
+        pump([&] { return SecondJoinClient.VehicleDriver.at(vehicle) == driver; });
+        ascend(14);
+        pump([&] { return observer.Position.Z > 2.0f; });
+        join.Disconnected(1);
+        pump([&] { return SecondJoinClient.Deleted.count(driver) && !observer.Engine; });
+        float descent_speed = 0;
+        for (int i = 0; i < 30; ++i) {
+            session.Advance(100ms);
+            pump([&] { return true; });
+            descent_speed = std::min(descent_speed, observer.Velocity.Z);
+        }
+        pump([&] { return observer.Position.Z < 0.42f && std::abs(observer.Velocity.Z) < 0.015f; });
+        Check(descent_speed < -2 && observer.Position.Z > 0.18f && SecondJoinClient.VehicleDriver.at(vehicle) == -1,
+            "Unpiloted aircraft failed to come down to the floor");
+        return;
+    }
+
     for (int i = 0; i < 30; ++i) {
         send_control(first, driver, false, 0, true);
     }
@@ -1608,6 +1675,7 @@ void Check_Vehicle_Driving(const HeadlessCollision &collision, const HeadlessJoi
     pump([&] { return observer.Position.X > -5.2f && std::abs(observer.Velocity.X) < 0.08f; });
     Check(observer.Position.X < -4.8f && observer.Position.X > start.X + 0.9f,
         "Vehicle hull did not stop at the static vehicle-only wall");
+    Check((observer.Axes & 0x00ffff00u) == 0x00808000u, "Ground vehicle replicated strafe or lift");
     const auto at_wall = observer.Position;
 
     Connect_Join_Client(late, u"Late", u"testpass", JoinKey, Receive_Late_Join);
@@ -1654,7 +1722,7 @@ void Check_Vehicle_Driving(const HeadlessCollision &collision, const HeadlessJoi
 void Check_Vehicle_Contacts(const HeadlessCollision &collision)
 {
     const auto &definitions = collision.Level().Vehicles();
-    Check(definitions.size() == 3 && definitions[2].UsesVehiclePhysics && definitions[2].Entrances.empty(),
+    Check(definitions.size() == 3 && definitions[2].Aircraft && definitions[2].UsesVehiclePhysics,
         "The parked aircraft needs an original vehicle hull and packet type");
     HeadlessSimulation simulation(collision);
     Check(simulation.Spawn_Soldier(1, PLAYERTYPE_NOD) && simulation.Spawn_Soldier(2, PLAYERTYPE_NOD) &&
@@ -1674,7 +1742,7 @@ void Check_Vehicle_Contacts(const HeadlessCollision &collision)
     const auto soldier_x = simulation.Find_Soldier(2)->Position.X;
     Check(soldier_x > -6.22f && soldier_x < -6.12f, "Infantry moved through the parked chassis");
     simulation.Set_Move_Input(2, Vector2(0, 0));
-    simulation.Set_Drive_Input(0, Vector2(1, 0));
+    simulation.Set_Vehicle_Input(0, Vector3(1, 0, 0));
     advance(32);
     Check(std::abs(first.Transform.Get_Translation().X + 7.02f) < 0.03f &&
         std::abs(simulation.Find_Soldier(2)->Position.X - soldier_x) < 0.001f,
@@ -1686,15 +1754,15 @@ void Check_Vehicle_Contacts(const HeadlessCollision &collision)
     Check(at_car.X > -6.21f && at_car.X < -6.06f && std::abs(first.Velocity.X) < 0.01f,
         "A non-solid soldier blocked traffic or the first car crossed the second hull");
 
-    simulation.Set_Drive_Input(0, Vector2(-1, 0));
+    simulation.Set_Vehicle_Input(0, Vector3(-1, 0, 0));
     advance(18);
-    simulation.Set_Drive_Input(0, Vector2(0, 0));
+    simulation.Set_Vehicle_Input(0, Vector3(0, 0, 0));
     advance(18);
     const float first_start = first.Transform.Get_Translation().X;
     const float second_start = second.Transform.Get_Translation().X;
     simulation.Set_Vehicle_Driver(1, 3, second.Transform.Get_Translation());
-    simulation.Set_Drive_Input(0, Vector2(1, 0));
-    simulation.Set_Drive_Input(1, Vector2(-1, 0));
+    simulation.Set_Vehicle_Input(0, Vector3(1, 0, 0));
+    simulation.Set_Vehicle_Input(1, Vector3(-1, 0, 0));
     advance(45);
     const float first_end = first.Transform.Get_Translation().X;
     const float second_end = second.Transform.Get_Translation().X;
@@ -1702,8 +1770,8 @@ void Check_Vehicle_Contacts(const HeadlessCollision &collision)
         second_end - first_end > 1.10f && second_end - first_end < 1.18f,
         "Opposing traffic interpenetrated during the same tick");
 
-    simulation.Set_Drive_Input(1, Vector2(0, 0));
-    simulation.Set_Drive_Input(0, Vector2(-1, 0));
+    simulation.Set_Vehicle_Input(1, Vector3(0, 0, 0));
+    simulation.Set_Vehicle_Input(0, Vector3(-1, 0, 0));
     advance(100);
     const auto at_aircraft = first.Transform.Get_Translation();
     Check(at_aircraft.X > -7.82f && at_aircraft.X < -7.63f && std::abs(first.Velocity.X) < 0.01f &&
@@ -2690,21 +2758,27 @@ int main(int argc, char **argv)
         const HeadlessArmorTable charge_armor{{17, {{0.5f, 0}}}, {23, {{2, 0}}}};
         const auto charge_join_data = Load_Headless_Join_Data(838, charge_armor, core.Find("strings.tdb").value(),
             core.Find("objects.ddb").value(), std::nullopt, [](const std::string &) { return std::nullopt; });
-        Write_Archive(data / "C&C_Vehicles.mix", {{"VEHICLES.LDD", Dynamic_Data(2, false, 6, true)},
+        Write_Archive(data / "C&C_Vehicles.mix", {{"VEHICLES.LDD", Dynamic_Data(2, false, 6, VehicleFixture::Ground)},
             {"VEHICLES.LSD", Static_Data()}, {"VEHICLES.DEP", dependencies}, {"COLLIDERS.W3D", Collision_Data(2, true)}});
         const MixArchive vehicles_archive(data / "C&C_Vehicles.mix");
         auto vehicles_level = HeadlessLevel::Load(vehicles_archive.Find("vehicles.lsd").value(),
             vehicles_archive.Find("vehicles.ldd").value(), core.Find("objects.ddb").value(), std::nullopt);
         const auto vehicles_collision = HeadlessCollision::Load(std::move(vehicles_level),
             [&](const std::string &name) { return vehicles_archive.Find(name); }, vehicles_archive.Find("vehicles.dep"));
-        Check_Vehicle_Driving(vehicles_collision, charge_join_data);
-        Write_Archive(data / "C&C_Traffic.mix", {{"TRAFFIC.LDD", Dynamic_Data(2, false, 6, true, true)}});
+        Check_Vehicle_Transport(vehicles_collision, charge_join_data);
+        Write_Archive(data / "C&C_Traffic.mix", {{"TRAFFIC.LDD", Dynamic_Data(2, false, 6, VehicleFixture::Traffic)},
+            {"FLIGHT.LDD", Dynamic_Data(2, false, 6, VehicleFixture::Flight)}});
         const MixArchive traffic_archive(data / "C&C_Traffic.mix");
         auto traffic_level = HeadlessLevel::Load(vehicles_archive.Find("vehicles.lsd").value(),
             traffic_archive.Find("traffic.ldd").value(), core.Find("objects.ddb").value(), std::nullopt);
         const auto traffic_collision = HeadlessCollision::Load(std::move(traffic_level),
             [&](const std::string &name) { return vehicles_archive.Find(name); }, vehicles_archive.Find("vehicles.dep"));
         Check_Vehicle_Contacts(traffic_collision);
+        auto flight_level = HeadlessLevel::Load(vehicles_archive.Find("vehicles.lsd").value(),
+            traffic_archive.Find("flight.ldd").value(), core.Find("objects.ddb").value(), std::nullopt);
+        const auto flight_collision = HeadlessCollision::Load(std::move(flight_level),
+            [&](const std::string &name) { return vehicles_archive.Find(name); }, vehicles_archive.Find("vehicles.dep"));
+        Check_Vehicle_Transport(flight_collision, charge_join_data);
         Check_Building_Combat(buildings_collision, true, &charge_join_data);
         const auto remote_join_data = Load_Headless_Join_Data(838, charge_armor, core.Find("strings.tdb").value(),
             core.Find("objects.ddb").value(), std::nullopt, [](const std::string &) { return std::nullopt; },

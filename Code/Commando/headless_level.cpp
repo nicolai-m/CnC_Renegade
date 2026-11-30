@@ -634,7 +634,8 @@ void HeadlessLevel::Load_Dynamic(const GameDataFile &data, const GameDataFile &d
             vehicle.Seats = definition->second.Seats;
             vehicle.UsesVehiclePhysics = definition->second.Kind != VehicleDefinition::Turret;
             vehicle.Tracked = definition->second.Kind == VehicleDefinition::Tank;
-            if (vehicle.UsesVehiclePhysics && definition->second.Kind != VehicleDefinition::Flying) {
+            vehicle.Aircraft = definition->second.Kind == VehicleDefinition::Flying;
+            if (vehicle.UsesVehiclePhysics) {
                 vehicle.Entrances = definition->second.Entrances;
                 vehicle.Exits = definition->second.Exits;
             }

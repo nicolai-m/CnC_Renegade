@@ -171,7 +171,7 @@ original maximum health. Repairs to allies award half the damage points for
 the amount restored. A beam can also disarm enemy C4 and proximity mines.
 The server sends the original harmless disarm effect and removes the charge.
 
-Linux loads ground vehicles, parked aircraft, and stationary turrets placed
+Linux loads ground vehicles, aircraft, and stationary turrets placed
 directly in a map's saved scene and sends them to clients. Use the action key at a ground
 vehicle's original entry zone to take the driver seat. The server processes
 acceleration, reverse and steering from the original controls at 50 Hz.
@@ -183,9 +183,16 @@ uses the vehicle's current position and heading to find a clear exit. It
 replicates the current pose and seat to clients, including late joins, and
 clears the seat if the driver disconnects.
 
-The driving model uses simplified traction and ground contact. Suspension,
-impact damage and pushing, flight controls, passenger seats, vehicle weapons,
-and AI turret behavior still need to be ported.
+Placed VTOL aircraft use the original forward, strafe, lift, and turn inputs.
+With the default keys, Space climbs and C descends. The server simulates flight
+at 50 Hz, applies the W3D hull to static and dynamic contacts, and limits
+movement to the map bounds. Releasing the controls brings the aircraft to a
+hover. Use the action key to disembark after landing. An aircraft whose pilot
+disconnects descends with its engine off.
+
+Driving and flight use simplified motion models. Suspension, aircraft pitch
+and roll, impact damage and pushing, passenger seats, vehicle weapons, and AI
+turret behavior still need to be ported.
 
 `TimeLimitMinutes` starts counting down when the server starts the loaded map.
 Clients receive the remaining round time when joining and after loading the
@@ -233,6 +240,8 @@ collision with a vehicle-only wall, braking when input expires, current pose
 on late joins, exit placement after driving, disconnects, and map reset.
 The dynamic collision fixture checks infantry and vehicle contacts, cars
 moving toward each other, and a car stopping at a parked aircraft.
+The flight case checks takeoff, turn and strafe updates, the map ceiling,
+hover after input timeout, late joins, landing, and pilot disconnects.
 
 On Linux arm64 and with the Linux amd64 build running under QEMU, graphical EA
 1.038 Windows clients loaded `C&C_Field.mix`, spawned and displayed another
