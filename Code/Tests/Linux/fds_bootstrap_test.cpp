@@ -376,8 +376,11 @@ void Check_Soldier_Simulation(const HeadlessCollision &collision)
         "A soldier who walks off the terrain should fall");
 }
 
-std::string Definitions(bool with_repair_weapon = false, bool with_vehicle_weapon = false)
+enum class VehicleArmament { None, Standard, Burst };
+
+std::string Definitions(bool with_repair_weapon = false, VehicleArmament vehicle_armament = VehicleArmament::None)
 {
+    const bool burst = vehicle_armament == VehicleArmament::Burst;
     auto definition = [](sint32 id, sint32 team) {
         return Chunk(CHUNKID_SPAWNER_DEF, Chunk(0x00100101,
             Chunk(1013991542, Chunk(0x100, Micro(1, id), false)) +
@@ -475,8 +478,8 @@ std::string Definitions(bool with_repair_weapon = false, bool with_vehicle_weapo
     const std::array<float, 15> entry_zone{1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1.4f, 1.1f, 1.0f};
     const std::array<float, 12> exit_transform{1, 0, 0, 0.5f, 0, 1, 0, -0.65f, 0, 0, 1, 0};
     const auto vehicle = [&](sint32 preset, sint32 type) {
-        const auto armament = with_vehicle_weapon && preset == 310 ?
-            Chunk(418001830, Micro(11, sint32{602}) + Micro(12, sint32{6}), false) : "";
+        const auto armament = vehicle_armament != VehicleArmament::None && preset == 310 ?
+            Chunk(418001830, Micro(11, sint32{602}) + Micro(12, sint32{burst ? 16 : 6}), false) : "";
         return Chunk(CHUNKID_GAME_OBJECT_DEF_VEHICLE, Chunk(0x00100101,
             Chunk(0x100, Micro(1, preset), false) +
             armament +
@@ -485,13 +488,16 @@ std::string Definitions(bool with_repair_weapon = false, bool with_vehicle_weapo
             Chunk(0x11051106, Micro(1, sint32{8}) + Micro(2, entry_zone), false) +
             Chunk(0x11051106, Micro(1, sint32{9}) + Micro(4, exit_transform), false)));
     };
-    const auto vehicle_ammo = [](sint32 id, bool guided) {
+    const auto vehicle_ammo = [burst](sint32 id, bool guided) {
         const auto guidance = guided ? Micro(18, 8.0f) + Micro(19, uint8{1}) + Micro(20, uint8{1}) +
             Micro(21, uint8{1}) + Micro(24, sint32{643}) : "";
+        const bool volleys = burst && !guided;
+        const auto burst_fields = volleys ? Micro(11, sint32{2}) + Micro(14, 1.0f) + Micro(15, sint32{2}) : "";
         return Chunk(CHUNKID_AMMO_DEF, Chunk(0x00100101,
             Chunk(1206091430, Chunk(0x100, Micro(1, id), false)) +
-            Chunk(1206091429, Micro(3, sint32{0}) + Micro(4, 20.0f) + Micro(5, 30.0f) +
-                Micro(6, guided ? 10.0f : 400.0f) + guidance + Micro(31, sint32{1}) + Micro(48, 2.0f), false)));
+            Chunk(1206091429, Micro(3, sint32{0}) + Micro(4, volleys ? 10.0f : 20.0f) + Micro(5, 30.0f) +
+                Micro(6, guided ? 10.0f : 400.0f) + guidance + burst_fields +
+                Micro(31, sint32{volleys ? 2 : 1}) + Micro(48, volleys ? 10.0f : 2.0f), false)));
     };
     return Chunk(CHUNKID_SAVELOAD_DEFMGR, Chunk(0x101,
         definition(100, PLAYERTYPE_NOD) + definition(200, PLAYERTYPE_GDI) + vehicle(310, 0) + vehicle(311, 3) +
@@ -505,8 +511,9 @@ std::string Definitions(bool with_repair_weapon = false, bool with_vehicle_weapo
         weapon(624, 1, 1, 7, 0, 646, 646) + weapon(625, 1, 1, 7, 0, 647, 647) + mine_powerup +
         thrown_charge + charge_physics + charge_ammo + remote_ammo + proximity_ammo + charge_explosion +
         weapon(626, -1, -1, 4, 3, 648, 648) + repair_powerup + repair_ammo + disarm_ammo + disarm_effect +
-        wreck_explosion + (with_vehicle_weapon ?
-            weapon(602, 2, 4, 3, 1, 652, 653) + vehicle_ammo(652, false) + vehicle_ammo(653, true) : "")));
+        wreck_explosion + (vehicle_armament != VehicleArmament::None ?
+            weapon(602, burst ? 10 : 2, burst ? 6 : 4, 3, 1, 652, 653) +
+                vehicle_ammo(652, false) + vehicle_ammo(653, true) : "")));
 }
 
 struct ArchiveEntry {
@@ -2563,17 +2570,27 @@ void Check_Vehicle_Combat(const HeadlessCollision &collision, HeadlessJoinData d
         "The late joiner received an obsolete vehicle or soldier state");
 }
 
-void Check_Vehicle_Weapons(const HeadlessCollision &collision, const HeadlessJoinData &data)
+void Check_Vehicle_Weapons(const HeadlessCollision &collision, const HeadlessJoinData &data, VehicleArmament armament)
 {
     FirstJoinClient = {};
     SecondJoinClient = {};
     LateJoinClient = {};
     const auto &weapon = data.VehicleWeapons.at(310);
-    Check(weapon.ClipRounds == 2 && weapon.ReserveRounds == 4 && weapon.PrimaryFire && weapon.SecondaryFire &&
+    const bool burst = armament == VehicleArmament::Burst;
+    const int starting_rounds = burst ? 16 : 6;
+    Check(weapon.Total_Rounds() == starting_rounds && weapon.PrimaryFire && weapon.SecondaryFire &&
         weapon.SecondaryFire->Bullet->Explosion == 643, "Vehicle weapon loadout did not use the original presets");
     const auto &homing = weapon.SecondaryFire->Bullet->Homing;
     Check(homing && homing->TurnRate == 8 && homing->ExplodeOnTerrain && homing->ExplodeOnExpiry,
         "Vehicle rocket did not load its homing and detonation settings");
+    if (burst) {
+        Check(weapon.Burst && weapon.Burst->MaxShots == 2 && weapon.Burst->DelaySeconds == 1 &&
+            weapon.PrimaryFire->RoundCost == 2 && weapon.PrimaryFire->Bullet->ProjectileCount == 2,
+            "Vehicle ammo did not load its burst, projectile count and cost");
+    } else {
+        Check(weapon.ClipRounds == 2 && weapon.ReserveRounds == 4 && !weapon.Burst,
+            "Vehicle weapon lost its standard magazine or reserve");
+    }
     const std::vector<HeadlessMap> maps{{"C&C_Test.mix", collision, data}};
     HeadlessJoinOptions options;
     options.Owner = u"FixtureHost";
@@ -2634,17 +2651,54 @@ void Check_Vehicle_Weapons(const HeadlessCollision &collision, const HeadlessJoi
     };
     constexpr ULONG action = 1u << ControlClass::BOOLEAN_ACTION;
     constexpr ULONG toggle_gunner = 1u << ControlClass::BOOLEAN_VEHICLE_TOGGLE_GUNNER;
-    const auto state = [&](int rounds, int health, bool override = false) {
+    const auto state = [&](int rounds, int health, bool override = false, ULONG fire = 0) {
         const auto synced = [&](const Join_Client_State &client) {
             const auto &frame = client.VehicleFrames.at(vehicle);
-            return frame.Rounds == rounds && frame.DriverIsGunner == override && frame.Fire == 0 &&
+            return frame.Rounds == rounds && frame.DriverIsGunner == override && frame.Fire == fire &&
                 client.Vitals.at(target).Health == std::round(health * 2047.0 / 2000.0);
         };
         return synced(FirstJoinClient) && synced(SecondJoinClient);
     };
     advance();
     controls(driver_client, driver, true, action, 0);
-    pump([&] { return SecondJoinClient.VehicleDriver.at(vehicle) == driver && state(6, 100); });
+    pump([&] { return SecondJoinClient.VehicleDriver.at(vehicle) == driver && state(starting_rounds, 100); });
+    if (burst) {
+        controls(driver_client, driver, false, 0, 1, false);
+        for (int step = 0; step < 4; ++step) {
+            session.Advance(50ms);
+        }
+        Check(session.Take_Combat_Hits().size() == 4, "The first burst did not fire two projectiles per shot");
+        pump([&] { return state(12, 80, false, 1); });
+
+        controls(driver_client, driver, false, 0, 2, false);
+        session.Advance(100ms);
+        pump([&] { return state(12, 80, false, 2); });
+        Check(session.Take_Combat_Hits().empty(), "Changing triggers bypassed the shared burst counter");
+
+        auto elapsed = 300ms;
+        std::size_t resumed_hits = 0;
+        while (elapsed < 1100ms && resumed_hits == 0) {
+            controls(driver_client, driver, false, 0, 1, false);
+            session.Advance(50ms);
+            elapsed += 50ms;
+            resumed_hits = session.Take_Combat_Hits().size();
+        }
+        Check(elapsed >= 500ms && resumed_hits == 2, "Held fire did not resume within the original burst interval");
+        for (int step = 0; step < 3; ++step) {
+            session.Advance(50ms);
+        }
+        Check(session.Take_Combat_Hits().size() == 2, "The resumed burst fired the wrong number of projectiles");
+        pump([&] { return state(8, 60, false, 1); });
+
+        controls(driver_client, driver, false, 0, 0, false);
+        session.Advance(20ms);
+        controls(driver_client, driver, false, 0, 1, false);
+        session.Advance(50ms);
+        Check(session.Take_Combat_Hits().size() == 2, "Releasing both triggers did not rearm the burst");
+        controls(driver_client, driver, false, 0, 0);
+        pump([&] { return state(6, 50); });
+        return;
+    }
     controls(driver_client, driver, false, 0, 1);
     pump([&] { return state(5, 90); });
 
@@ -3253,12 +3307,14 @@ int main(int argc, char **argv)
         const auto vehicle_combat_collision = HeadlessCollision::Load(std::move(vehicle_combat_level),
             [&](const std::string &name) { return vehicles_archive.Find(name); }, vehicles_archive.Find("vehicles.dep"));
         Check_Vehicle_Combat(vehicle_combat_collision, repair_join_data);
-        Write_Archive(data / "vehicle-weapons.dbs", {{"OBJECTS.DDB", Definitions(false, true)}});
-        const MixArchive vehicle_weapons_archive(data / "vehicle-weapons.dbs");
-        const auto vehicle_weapons_data = Load_Headless_Join_Data(838, charge_armor, core.Find("strings.tdb").value(),
-            vehicle_weapons_archive.Find("objects.ddb").value(), std::nullopt,
-            [](const std::string &) { return std::nullopt; });
-        Check_Vehicle_Weapons(vehicle_combat_collision, vehicle_weapons_data);
+        for (const auto armament : {VehicleArmament::Standard, VehicleArmament::Burst}) {
+            Write_Archive(data / "vehicle-weapons.dbs", {{"OBJECTS.DDB", Definitions(false, armament)}});
+            const MixArchive vehicle_weapons_archive(data / "vehicle-weapons.dbs");
+            const auto vehicle_weapons_data = Load_Headless_Join_Data(838, charge_armor, core.Find("strings.tdb").value(),
+                vehicle_weapons_archive.Find("objects.ddb").value(), std::nullopt,
+                [](const std::string &) { return std::nullopt; });
+            Check_Vehicle_Weapons(vehicle_combat_collision, vehicle_weapons_data, armament);
+        }
         Check_Proximity_Combat(vehicle_combat_collision, proximity_join_data);
         const auto repair_mine_data = Load_Headless_Join_Data(838, repair_armor, core.Find("strings.tdb").value(),
             repair_archive.Find("objects.ddb").value(), std::nullopt, [](const std::string &) { return std::nullopt; },

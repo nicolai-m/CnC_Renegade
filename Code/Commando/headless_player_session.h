@@ -58,6 +58,14 @@ private:
     struct WeaponCycle {
         WeaponState State;
         float Remaining = 0;
+        int BurstShots = 0;
+        float BurstRemaining = 0;
+
+        void Transition(WeaponState state, float remaining = 0)
+        {
+            State = state;
+            Remaining = remaining;
+        }
     };
 
     struct Peer {
@@ -190,7 +198,7 @@ private:
     static void Select_Weapon(Peer &peer, ULONG controls);
     void Advance_Weapon(int player_id, Peer &peer, float seconds, ULONG fire_controls, bool reload);
     template<class Fire>
-    static void Advance_Weapon(HeadlessSpawnWeapon &weapon, WeaponCycle &cycle, float seconds,
+    void Advance_Weapon(HeadlessSpawnWeapon &weapon, WeaponCycle &cycle, float seconds,
         ULONG fire_controls, bool reload, Fire fire);
     int Vehicle_Gunner(std::size_t index) const;
     static ULONG Vehicle_Triggers(const VehicleState &vehicle, const Peer *gunner);

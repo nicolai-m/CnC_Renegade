@@ -26,6 +26,7 @@ struct HeadlessBulletDefinition {
     float Spread;
     int Explosion = 0;
     std::optional<HeadlessHomingDefinition> Homing;
+    int ProjectileCount = 1;
 };
 
 struct HeadlessExplosionDefinition {
@@ -67,6 +68,11 @@ struct HeadlessFireMode {
     std::optional<HeadlessChargeDefinition> Charge;
 };
 
+struct HeadlessBurstDefinition {
+    int MaxShots;
+    float DelaySeconds;
+};
+
 struct HeadlessSpawnWeapon {
     int DefinitionId;
     float KeyNumber;
@@ -77,6 +83,7 @@ struct HeadlessSpawnWeapon {
     std::optional<HeadlessFireMode> PrimaryFire;
     std::optional<HeadlessFireMode> SecondaryFire;
     unsigned DetonationMode = 0;
+    std::optional<HeadlessBurstDefinition> Burst;
 
     int Total_Rounds() const;
 };

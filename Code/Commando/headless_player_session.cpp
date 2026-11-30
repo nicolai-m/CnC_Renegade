@@ -628,7 +628,7 @@ template<class Fire>
 void HeadlessPlayerSession::Advance_Weapon(HeadlessSpawnWeapon &weapon, WeaponCycle &cycle, float seconds,
     ULONG fire_controls, bool reload, Fire fire)
 {
-    if (!weapon.PrimaryFire && !weapon.SecondaryFire) {
+    if (seconds <= 0 || (!weapon.PrimaryFire && !weapon.SecondaryFire)) {
         return;
     }
     const HeadlessFireMode *mode = nullptr;
@@ -637,8 +637,17 @@ void HeadlessPlayerSession::Advance_Weapon(HeadlessSpawnWeapon &weapon, WeaponCy
     } else if ((fire_controls & FireSecondary) && weapon.SecondaryFire) {
         mode = &*weapon.SecondaryFire;
     }
+    if (weapon.Burst) {
+        cycle.BurstRemaining -= seconds;
+        if (!mode || cycle.BurstRemaining <= 0) {
+            cycle.BurstShots = weapon.Burst->MaxShots;
+            // The original refreshes the window at 50–100% of the preset delay.
+            cycle.BurstRemaining = weapon.Burst->DelaySeconds *
+                std::uniform_real_distribution<float>(0.5f, 1.0f)(SpreadRandom);
+        }
+    }
     const auto start_reload = [&] {
-        cycle = {WeaponState::Reloading, weapon.ReloadSeconds};
+        cycle.Transition(WeaponState::Reloading, weapon.ReloadSeconds);
     };
     const bool can_reload = weapon.ClipSize > 0 && weapon.ReserveRounds != 0;
     if (reload && cycle.State == WeaponState::Ready && can_reload) {
@@ -648,8 +657,8 @@ void HeadlessPlayerSession::Advance_Weapon(HeadlessSpawnWeapon &weapon, WeaponCy
         if (cycle.State == WeaponState::Ready) {
             if (weapon.ClipRounds == 0 && weapon.ReserveRounds != 0 && weapon.ClipSize > 0) {
                 start_reload();
-            } else if (mode && weapon.ClipRounds != 0) {
-                cycle = {WeaponState::Charging, mode->ChargeSeconds};
+            } else if (mode && weapon.ClipRounds != 0 && (!weapon.Burst || cycle.BurstShots > 0)) {
+                cycle.Transition(WeaponState::Charging, mode->ChargeSeconds);
             } else {
                 return;
             }
@@ -661,9 +670,12 @@ void HeadlessPlayerSession::Advance_Weapon(HeadlessSpawnWeapon &weapon, WeaponCy
         seconds -= cycle.Remaining;
         switch (cycle.State) {
         case WeaponState::Charging:
-            cycle = {WeaponState::Firing, mode ? mode->ShotInterval :
-                (weapon.PrimaryFire ? weapon.PrimaryFire->ShotInterval : weapon.SecondaryFire->ShotInterval)};
+            cycle.Transition(WeaponState::Firing, mode ? mode->ShotInterval :
+                (weapon.PrimaryFire ? weapon.PrimaryFire->ShotInterval : weapon.SecondaryFire->ShotInterval));
             if (mode) {
+                if (weapon.Burst) {
+                    --cycle.BurstShots;
+                }
                 if (weapon.ClipRounds > 0) {
                     weapon.ClipRounds = std::max(0, weapon.ClipRounds - mode->RoundCost);
                 }
@@ -682,7 +694,7 @@ void HeadlessPlayerSession::Advance_Weapon(HeadlessSpawnWeapon &weapon, WeaponCy
         default:
             break;
         }
-        cycle = {WeaponState::Ready};
+        cycle.Transition(WeaponState::Ready);
     }
 }
 
@@ -765,25 +777,31 @@ void HeadlessPlayerSession::Fire_Bullet(const Peer &peer, int team, const Vector
         return;
     }
     direction.Normalize();
-    if (definition.Spread > 0) {
-        auto random = std::uniform_real_distribution<float>(0, 1);
-        const float theta = random(SpreadRandom) * 6.283185307f;
-        const float angle = random(SpreadRandom) * definition.Spread;
-        const Vector3 axis = std::abs(direction.Z) > 0.99f ? Vector3(0, 1, 0) : Vector3(0, 0, 1);
-        auto right = Vector3::Cross_Product(direction, axis);
-        right.Normalize();
-        const auto up = Vector3::Cross_Product(right, direction);
-        direction = direction * std::cos(angle) + (right * std::cos(theta) + up * std::sin(theta)) * std::sin(angle);
-    }
-    Bullet bullet{{peer.SoldierObject, team, definition.Damage, definition.Warhead},
+    Bullet launch{{peer.SoldierObject, team, definition.Damage, definition.Warhead},
         start, direction, definition.Speed, definition.Range * 1.2f, vehicle, definition.Explosion, {}};
-    if (definition.Speed >= InstantBulletSpeed) {
-        Trace_Bullet(bullet, start + direction * definition.Range);
-    } else if (Bullets.size() < MaxActiveBullets) {
-        if (definition.Homing) {
-            bullet.Homing = Acquire_Homing_Target(bullet, *definition.Homing, peer.Target);
+    if (definition.Homing) {
+        launch.Homing = Acquire_Homing_Target(launch, *definition.Homing, peer.Target);
+    }
+    for (int i = 0; i < definition.ProjectileCount; ++i) {
+        auto bullet = launch;
+        if (definition.Spread > 0) {
+            auto random = std::uniform_real_distribution<float>(0, 1);
+            const float theta = random(SpreadRandom) * 6.283185307f;
+            const float angle = random(SpreadRandom) * definition.Spread;
+            const Vector3 axis = std::abs(direction.Z) > 0.99f ? Vector3(0, 1, 0) : Vector3(0, 0, 1);
+            auto right = Vector3::Cross_Product(direction, axis);
+            right.Normalize();
+            const auto up = Vector3::Cross_Product(right, direction);
+            bullet.Direction = direction * std::cos(angle) +
+                (right * std::cos(theta) + up * std::sin(theta)) * std::sin(angle);
         }
-        Bullets.push_back(bullet);
+        if (definition.Speed >= InstantBulletSpeed) {
+            Trace_Bullet(bullet, start + bullet.Direction * definition.Range);
+        } else if (Bullets.size() < MaxActiveBullets) {
+            Bullets.push_back(std::move(bullet));
+        } else {
+            break;
+        }
     }
 }
 

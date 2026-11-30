@@ -84,6 +84,7 @@ struct WeaponDefinition {
 struct AmmoDefinition {
     int Type = 0;
     int BurstMax = 0;
+    float BurstDelay = 0;
     int RoundCost = 1;
     float RateOfFire = 1;
     float ChargeSeconds = 0;
@@ -280,6 +281,7 @@ void Read_Ammo(BoundedChunkReader &reader, EquipmentDefinitions &equipment)
                 case 7: ammo.Gravity = reader.Value<float>(); break;
                 case 10: ammo.Spread = reader.Value<float>(); break;
                 case 11: ammo.SprayCount = reader.Value<sint32>(); break;
+                case 14: ammo.BurstDelay = reader.Value<float>(); break;
                 case 15: ammo.BurstMax = reader.Value<sint32>(); break;
                 case 17: ammo.SoftPierceLimit = reader.Value<sint32>(); break;
                 case 18: ammo.TurnRate = reader.Value<float>(); break;
@@ -438,14 +440,16 @@ std::optional<HeadlessFireMode> Get_Fire_Mode(const EquipmentDefinitions &equipm
     constexpr int TimedC4Ammo = 2;
     constexpr int ProximityC4Ammo = 3;
     constexpr float MaxShotsPerSecond = 1000;
+    constexpr int MaxVehicleProjectiles = 64;
     const auto def = equipment.Ammo.find(id);
     if (def == equipment.Ammo.end()) {
         return std::nullopt;
     }
     const auto &ammo = def->second;
     const bool c4 = style == FireStyle::C4;
+    const bool vehicle = style == FireStyle::Vehicle;
     if ((c4 ? ammo.Type < RemoteC4Ammo || ammo.Type > ProximityC4Ammo : ammo.Type != NormalAmmo) ||
-        ammo.BurstMax != 0 || ammo.RoundCost < 0 ||
+        (!vehicle && ammo.BurstMax != 0) || ammo.RoundCost < 0 ||
         !std::isfinite(ammo.RateOfFire) || ammo.RateOfFire <= 0 || ammo.RateOfFire > MaxShotsPerSecond ||
         !std::isfinite(charge_seconds) || charge_seconds < 0) {
         return std::nullopt;
@@ -496,20 +500,21 @@ std::optional<HeadlessFireMode> Get_Fire_Mode(const EquipmentDefinitions &equipm
     const bool valid_damage = style == FireStyle::RepairBeam ? ammo.Beam && ammo.Damage < 0 && ammo.Speed >= 400 :
         ammo.Damage > 0;
     const auto explosion = equipment.Explosions.find(ammo.Explosion);
-    const bool valid_explosion = ammo.Explosion == 0 || (style == FireStyle::Vehicle &&
+    const bool valid_explosion = ammo.Explosion == 0 || (vehicle &&
         explosion != equipment.Explosions.end() && std::isfinite(explosion->second.Radius) &&
         explosion->second.Radius >= 0 && std::isfinite(explosion->second.Damage) && explosion->second.Damage >= 0 &&
         !armor.empty() && explosion->second.Warhead < armor.front().Warheads.size());
-    const bool valid_tracking = !ammo.Tracking || (style == FireStyle::Vehicle && ammo.Speed < 400 &&
+    const bool valid_tracking = !ammo.Tracking || (vehicle && ammo.Speed < 400 &&
         std::isfinite(ammo.TurnRate) && ammo.TurnRate >= 0 &&
         std::isfinite(ammo.RandomTrackingScale) && ammo.RandomTrackingScale >= 0 && ammo.RandomTrackingScale <= 1);
     if (ammo.Warhead >= 0 && std::isfinite(ammo.Damage) && valid_damage &&
         std::isfinite(ammo.Range) && ammo.Range > 0 && ammo.Range <= 1000 &&
         std::isfinite(ammo.Speed) && ammo.Speed > 0 &&
         std::isfinite(ammo.Spread) && ammo.Spread >= 0 && ammo.Spread <= 1 &&
-        ammo.Gravity == 0 && ammo.SprayCount <= 1 && ammo.SoftPierceLimit <= 1 && valid_tracking && valid_explosion) {
+        ammo.Gravity == 0 && ammo.SprayCount <= (vehicle ? MaxVehicleProjectiles : 1) &&
+        ammo.SoftPierceLimit <= 1 && valid_tracking && valid_explosion) {
         mode.Bullet = HeadlessBulletDefinition{ammo.Damage, static_cast<unsigned>(ammo.Warhead),
-            ammo.Range, ammo.Speed, ammo.Spread, ammo.Explosion, {}};
+            ammo.Range, ammo.Speed, ammo.Spread, ammo.Explosion, {}, std::max(1, ammo.SprayCount)};
         if (ammo.Tracking) {
             mode.Bullet->Homing = HeadlessHomingDefinition{ammo.TurnRate, ammo.RandomTrackingScale,
                 ammo.TerrainActivated, ammo.TimeActivated};
@@ -536,14 +541,26 @@ std::optional<HeadlessSpawnWeapon> Load_Vehicle_Weapon(const Record &vehicle, co
         reserve = std::min(std::max(-1, def.MaxInventoryRounds), vehicle.WeaponRounds - clip);
     }
     const auto primary_ammo = equipment.Ammo.find(def.PrimaryAmmo);
-    const float charge = primary_ammo == equipment.Ammo.end() ? 0 : primary_ammo->second.ChargeSeconds;
+    float charge = 0;
+    std::optional<HeadlessBurstDefinition> burst;
+    if (primary_ammo != equipment.Ammo.end()) {
+        const auto &ammo = primary_ammo->second;
+        charge = ammo.ChargeSeconds;
+        // WeaponClass uses the primary ammo's burst counter for both triggers.
+        if (ammo.BurstMax < 0 || (ammo.BurstMax > 0 && (!std::isfinite(ammo.BurstDelay) || ammo.BurstDelay < 0))) {
+            return std::nullopt;
+        }
+        if (ammo.BurstMax > 0) {
+            burst = HeadlessBurstDefinition{ammo.BurstMax, ammo.BurstDelay};
+        }
+    }
     const auto mode = [&](int ammo) -> std::optional<HeadlessFireMode> {
         auto fire = Get_Fire_Mode(equipment, armor, ammo, charge, FireStyle::Vehicle);
         return fire && fire->Bullet ? std::move(fire) : std::nullopt;
     };
     return HeadlessSpawnWeapon{id, def.KeyNumber, clip_size, clip, reserve,
         std::isfinite(def.ReloadSeconds) ? std::max(0.0f, def.ReloadSeconds) : 0.0f,
-        mode(def.PrimaryAmmo), mode(def.SecondaryAmmo)};
+        mode(def.PrimaryAmmo), mode(def.SecondaryAmmo), 0, burst};
 }
 
 void Load_Starting_Weapons(const Record &record, const EquipmentDefinitions &equipment, const HeadlessArmorTable &armor,
