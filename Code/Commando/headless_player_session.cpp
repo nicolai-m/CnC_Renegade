@@ -266,10 +266,15 @@ void HeadlessPlayerSession::Initialize_Map_Objects()
         Vehicles.push_back({vehicle.Health > 0 ? Allocate_Network_Object() : 0, vehicle.PlayerType,
             vehicle.Health, vehicle.Shield, Armor ? Headless_Armor_Index(*Armor, vehicle.SkinSaveId) : 0,
             Armor ? Headless_Armor_Index(*Armor, vehicle.ShieldSaveId) : 0});
+        auto &state = Vehicles.back();
+        state.Aim = {vehicle.SavedTurretTurn, vehicle.SavedBarrelTilt};
+        const auto &mount = Simulation.Map_Collision().Vehicle_Weapon_Mount(Vehicles.size() - 1);
+        const auto muzzle = mount.Muzzle_Transform(0, vehicle.Transform, state.Aim).value_or(vehicle.Transform);
+        state.Target = vehicle.SavedTarget.value_or(muzzle * Vector3(20, 0, 0));
         if (vehicle.UsesVehiclePhysics && VehicleWeapons) {
             const auto weapon = VehicleWeapons->find(vehicle.DefinitionId);
             if (weapon != VehicleWeapons->end()) {
-                Vehicles.back().Weapon = weapon->second;
+                state.Weapon = weapon->second;
             }
         }
     }
@@ -561,7 +566,7 @@ bool HeadlessPlayerSession::Use_Vehicle(int peer_id, Peer &peer)
         if (seat == state.Seats.begin()) {
             vehicle.DriverIsGunner = false;
         }
-        peer.Target = position + state.Transform.Get_X_Vector();
+        peer.Target = vehicle.Target;
         Simulation.Set_Vehicle_Seat(index, seat - state.Seats.begin(), peer_id, position);
         Broadcast_Vehicle(index, NetworkObjectClass::BIT_RARE);
         return true;
@@ -725,11 +730,21 @@ ULONG HeadlessPlayerSession::Vehicle_Triggers(const VehicleState &vehicle, const
 void HeadlessPlayerSession::Advance_Vehicle_Weapon(std::size_t index, HeadlessSimulation::Clock::duration elapsed)
 {
     auto &vehicle = Vehicles[index];
-    if (!vehicle.Weapon || vehicle.ObjectId == 0) {
+    if (vehicle.ObjectId == 0) {
         return;
     }
     const auto found = Peers.find(Vehicle_Gunner(index));
     auto *gunner = found != Peers.end() && found->second.Ready ? &found->second : nullptr;
+    if (gunner) {
+        const auto &collision = Simulation.Map_Collision();
+        const auto &mount = collision.Vehicle_Weapon_Mount(index);
+        vehicle.Target = gunner->Target;
+        mount.Advance_Aim(collision.Level().Vehicles()[index], Simulation.Vehicle_State(index).Transform,
+            vehicle.Target, std::chrono::duration<float>(elapsed).count(), vehicle.Aim);
+    }
+    if (!vehicle.Weapon) {
+        return;
+    }
     const auto held = gunner ? std::min(elapsed, gunner->InputRemaining) : HeadlessSimulation::Clock::duration{};
     const auto fire = [&](const HeadlessFireMode &mode, bool primary) {
         Fire_Vehicle_Bullet(index, *gunner, *mode.Bullet, primary);
@@ -748,30 +763,10 @@ void HeadlessPlayerSession::Fire_Vehicle_Bullet(std::size_t index, const Peer &g
     auto &vehicle = Vehicles[index];
     const auto &pose = Simulation.Vehicle_State(index).Transform;
     const auto &mount = Simulation.Map_Collision().Vehicle_Weapon_Mount(index);
-    const std::size_t first = primary ? 0 : 2;
-    std::size_t muzzle_index = first + (vehicle.ShotsFired++ & 1u);
-    if (!mount.Muzzles[muzzle_index]) {
-        muzzle_index = mount.Muzzles[first] ? first : 0;
-    }
-    const auto &muzzle = mount.Muzzles[muzzle_index];
-    auto start = pose * Vector3(0, 0, 0.8f);
-    auto direction = gunner.Target - start;
-    if (muzzle) {
-        if (mount.Turret && (!definition.Homing || mount.RotatesWithTurret[muzzle_index])) {
-            Vector3 target;
-            Matrix3D::Inverse_Transform_Vector(pose, gunner.Target, &target);
-            const auto aim = target - *mount.Turret;
-            Matrix3D yaw(true);
-            yaw.Rotate_Z(std::atan2(aim.Y, aim.X));
-            start = pose * (*mount.Turret + yaw * (muzzle->Get_Translation() - *mount.Turret));
-            direction = definition.Homing ? pose.Rotate_Vector(yaw.Rotate_Vector(muzzle->Get_X_Vector())) :
-                gunner.Target - start;
-        } else {
-            const auto world_muzzle = pose * *muzzle;
-            start = world_muzzle.Get_Translation();
-            direction = world_muzzle.Get_X_Vector();
-        }
-    }
+    const std::size_t muzzle_index = (primary ? 0 : 2) + (vehicle.ShotsFired++ & 1u);
+    const auto muzzle = mount.Muzzle_Transform(muzzle_index, pose, vehicle.Aim);
+    const auto start = muzzle ? muzzle->Get_Translation() : pose * Vector3(0, 0, 0.8f);
+    const auto direction = muzzle ? muzzle->Get_X_Vector() : gunner.Target - start;
     Fire_Bullet(gunner, vehicle.PlayerType, start, direction, definition, index);
 }
 
@@ -1800,8 +1795,7 @@ void HeadlessPlayerSession::Send_Vehicle(std::size_t index, int recipient, BYTE 
     packet.Add(vehicle.DriverIsGunner);
     const int gunner_id = Vehicle_Gunner(index);
     const auto *gunner = gunner_id != 0 ? &Peers.at(gunner_id) : nullptr;
-    const auto target = gunner ? gunner->Target : position + state.Transform.Get_X_Vector();
-    Write_Smart_Frequent(packet, target, Vehicle_Triggers(vehicle, gunner), state.Input, state.Steering);
+    Write_Smart_Frequent(packet, vehicle.Target, Vehicle_Triggers(vehicle, gunner), state.Input, state.Steering);
     Connection.Send_Packet_To_Individual(packet, recipient,
         dirty == NetworkObjectClass::BIT_FREQUENT ? SEND_UNRELIABLE : SEND_RELIABLE);
 }

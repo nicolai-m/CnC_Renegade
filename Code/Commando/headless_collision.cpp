@@ -180,6 +180,83 @@ AABoxClass HeadlessCollision::Collider::Aligned_Box() const
     return AABoxClass(Transform.Get_Translation() + Shape->Bounds.Center, Shape->Bounds.Extent);
 }
 
+Matrix3D HeadlessCollision::VehicleWeaponMount::Pivot_Transform(
+    const Pivot &pivot, const Matrix3D &pose, const Angles &angles) const
+{
+    const auto parent = pivot.Parent ? Joint_Transform(*pivot.Parent, pose, angles) : pose;
+    return parent * pivot.Transform;
+}
+
+Matrix3D HeadlessCollision::VehicleWeaponMount::Joint_Transform(
+    Joint joint, const Matrix3D &pose, const Angles &angles) const
+{
+    auto transform = Pivot_Transform(*Joints[static_cast<std::size_t>(joint)], pose, angles);
+    if (joint == Joint::Turret) {
+        transform.Rotate_Z(angles.Turn);
+    }
+    if (joint == Joint::Barrel || !Joints[static_cast<std::size_t>(Joint::Barrel)]) {
+        transform.Rotate_Y(-angles.Tilt);
+    }
+    return transform;
+}
+
+void HeadlessCollision::VehicleWeaponMount::Advance_Aim(const HeadlessLevel::Vehicle &definition,
+    const Matrix3D &pose, const Vector3 &target, float seconds, Angles &angles) const
+{
+    constexpr float radians = 3.14159265358979323846f / 180;
+    constexpr float fast_rate = 1000 * radians;
+    constexpr float tilt_arc = 80 * radians;
+    constexpr float fast_aim_tolerance = 2 * radians;
+    const bool turret = Joints[static_cast<std::size_t>(Joint::Turret)].has_value();
+    const bool barrel = Joints[static_cast<std::size_t>(Joint::Barrel)].has_value();
+    if (!turret && !barrel) {
+        return;
+    }
+    const auto step = [&](float &angle, float correction, const HeadlessLevel::VehicleWeaponAxis &axis) {
+        if (axis.Rate < fast_rate) {
+            const float travel = axis.Rate * seconds;
+            correction = std::clamp(correction, -travel, travel);
+        }
+        angle = std::clamp(angle + correction, axis.Minimum, axis.Maximum);
+    };
+    // VehicleGameObj::Set_Targeting permits up to three corrections for very fast turrets.
+    for (int pass = 0; pass < 4; ++pass) {
+        float turn = 0;
+        float tilt = 0;
+        if (turret) {
+            Vector3 local;
+            Matrix3D::Inverse_Transform_Vector(Joint_Transform(Joint::Turret, pose, angles), target, &local);
+            turn = std::atan2(local.Y, local.X);
+            if (BarrelOffset != 0) {
+                turn -= std::atan2(BarrelOffset, std::hypot(local.X, local.Y));
+            }
+        }
+        if (barrel && std::abs(turn) < tilt_arc) {
+            Vector3 local;
+            Matrix3D::Inverse_Transform_Vector(Joint_Transform(Joint::Barrel, pose, angles), target, &local);
+            tilt = std::atan2(local.Z, std::hypot(local.X, local.Y));
+        }
+        step(angles.Turn, turn, definition.WeaponTurn);
+        step(angles.Tilt, tilt, definition.WeaponTilt);
+        if (definition.WeaponTurn.Rate <= fast_rate ||
+            (std::abs(turn) < fast_aim_tolerance && std::abs(tilt) <= fast_aim_tolerance)) {
+            break;
+        }
+    }
+}
+
+std::optional<Matrix3D> HeadlessCollision::VehicleWeaponMount::Muzzle_Transform(
+    std::size_t index, const Matrix3D &pose, const Angles &angles) const
+{
+    if (!Muzzles[index]) {
+        index &= ~std::size_t{1};
+        if (!Muzzles[index]) {
+            index = 0;
+        }
+    }
+    return Muzzles[index] ? std::optional<Matrix3D>(Pivot_Transform(*Muzzles[index], pose, angles)) : std::nullopt;
+}
+
 struct HeadlessCollision::Loader {
     struct Model {
         std::shared_ptr<Geometry> Shape;
@@ -512,20 +589,33 @@ struct HeadlessCollision::Loader {
             return found == bones->Pivots.end() ? std::nullopt :
                 std::optional<std::size_t>(found - bones->Pivots.begin());
         };
-        const auto turret = pivot("turret");
-        if (turret) {
-            mount.Turret = bones->Pose[*turret].Get_Translation();
+        const std::array joints{pivot("turret"), pivot("barrel")};
+        const auto bind = [&](std::size_t bone) -> VehicleWeaponMount::Pivot {
+            for (std::size_t parent = bones->Parents[bone]; parent != 0; parent = bones->Parents[parent]) {
+                const auto found = std::find(joints.begin(), joints.end(), parent);
+                if (found != joints.end()) {
+                    Matrix3D inverse;
+                    bones->Pose[parent].Get_Orthogonal_Inverse(inverse);
+                    return {inverse * bones->Pose[bone], static_cast<VehicleWeaponMount::Joint>(found - joints.begin())};
+                }
+            }
+            return {bones->Pose[bone], {}};
+        };
+        for (std::size_t i = 0; i < joints.size(); ++i) {
+            if (joints[i]) {
+                mount.Joints[i] = bind(*joints[i]);
+            }
+        }
+        if (joints[0]) {
+            Vector3 offset;
+            const auto barrel_position = bones->Pose[joints[1].value_or(0)].Get_Translation();
+            Matrix3D::Inverse_Transform_Vector(bones->Pose[*joints[0]], barrel_position, &offset);
+            mount.BarrelOffset = std::abs(offset.Y) >= 0.1f ? offset.Y : 0;
         }
         const std::array<std::string, 4> muzzles{"muzzlea0", "muzzlea1", "muzzleb0", "muzzleb1"};
         for (std::size_t i = 0; i < muzzles.size(); ++i) {
             if (const auto muzzle = pivot(muzzles[i])) {
-                mount.Muzzles[i] = bones->Pose[*muzzle];
-                for (std::size_t bone = *muzzle; turret && bone != 0; bone = bones->Parents[bone]) {
-                    if (bone == *turret) {
-                        mount.RotatesWithTurret[i] = true;
-                        break;
-                    }
-                }
+                mount.Muzzles[i] = bind(*muzzle);
             }
         }
         for (int i = 0; i < seats; ++i) {

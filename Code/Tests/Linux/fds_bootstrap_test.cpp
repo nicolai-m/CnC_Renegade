@@ -125,7 +125,7 @@ std::string Static_Data(uint32 last_link = 2, float world_extent = 20, bool with
         Chunk(CHUNKID_WWPHYS_BEGIN + 1, Chunk(0x06090609, Chunk(0x770100, objects)));
 }
 
-std::string Collision_Data(uint32 last_vertex = 2, bool with_vehicle = false)
+std::string Collision_Data(uint32 last_vertex = 2, bool with_vehicle = false, bool with_turret = false)
 {
     W3dMeshHeader3Struct mesh{};
     mesh.Attributes = W3D_MESH_FLAG_COLLISION_TYPE_PHYSICAL | W3D_MESH_FLAG_COLLISION_TYPE_PROJECTILE;
@@ -185,12 +185,34 @@ std::string Collision_Data(uint32 last_vertex = 2, bool with_vehicle = false)
         W3dHLodHeaderStruct car{};
         car.LodCount = 1;
         std::strcpy(car.Name, "TEST_CAR");
+        std::string weapon_hierarchy;
+        if (with_turret) {
+            std::strcpy(car.HierarchyName, "fixture_weapon");
+            W3dHierarchyStruct joints{};
+            joints.Version = W3D_MAKE_VERSION(4, 1);
+            joints.NumPivots = 5;
+            std::strcpy(joints.Name, car.HierarchyName);
+            W3dPivotStruct weapon[5]{};
+            const auto pivot = [&](std::size_t index, const char *name, uint32 parent, W3dVectorStruct translation) {
+                std::strcpy(weapon[index].Name, name);
+                weapon[index].ParentIdx = parent;
+                weapon[index].Translation = translation;
+                weapon[index].Rotation.Q[3] = 1;
+            };
+            pivot(0, "root", 0xffffffffu, {});
+            pivot(1, "turret", 0, {0.2f, 0, 0.8f});
+            pivot(2, "barrel", 1, {0.4f, 0.2f, 0});
+            pivot(3, "muzzlea0", 2, {0.4f, -0.2f, 0});
+            pivot(4, "muzzleb0", 0, {0.7f, -0.8f, 0.6f});
+            weapon_hierarchy = Chunk(W3D_CHUNK_HIERARCHY, Chunk(W3D_CHUNK_HIERARCHY_HEADER, Bytes(joints), false) +
+                Chunk(W3D_CHUNK_PIVOTS, Bytes(weapon), false));
+        }
         vehicle_geometry = box("testmesh.road", W3D_BOX_ATTRIBUTE_ALIGNED | W3D_MESH_FLAG_COLLISION_TYPE_PHYSICAL,
             {0, 0, -0.5f}, {3.5f, 4.0f, 0.5f}) +
             box("testmesh.vehicle_wall", W3D_BOX_ATTRIBUTE_ALIGNED | W3D_MESH_FLAG_COLLISION_TYPE_VEHICLE,
                 {1.7f, 2, 0.9f}, {0.1f, 1.2f, 0.9f}) +
             box("TEST_CAR.WORLDBOX", W3D_BOX_ATTRIBUTE_ORIENTED, {0, 0, 0.2f}, {0.55f, 0.28f, 0.45f}) +
-            Chunk(W3D_CHUNK_HLOD, Chunk(W3D_CHUNK_HLOD_HEADER, Bytes(car), false) +
+            weapon_hierarchy + Chunk(W3D_CHUNK_HLOD, Chunk(W3D_CHUNK_HLOD_HEADER, Bytes(car), false) +
                 parts(W3D_CHUNK_HLOD_LOD_ARRAY, 1, part("TEST_CAR.WORLDBOX", 0)));
         aggregates += part("testmesh.road", 0) + part("testmesh.vehicle_wall", 0);
     }
@@ -227,7 +249,7 @@ std::string Collision_Data(uint32 last_vertex = 2, bool with_vehicle = false)
 enum class VehicleFixture { None, Ground, Traffic, Flight };
 
 std::string Dynamic_Data(float spawn_y = 2, bool with_buildings = false, float gdi_spawn_x = 6,
-    VehicleFixture vehicle_fixture = VehicleFixture::None)
+    VehicleFixture vehicle_fixture = VehicleFixture::None, bool weapon_angles = false)
 {
     auto spawner = [](sint32 id, sint32 definition, float x, float y) {
         const std::array<float, 12> transform{1, 0, 0, x, 0, 1, 0, y, 0, 0, 1, 3};
@@ -252,13 +274,16 @@ std::string Dynamic_Data(float spawn_y = 2, bool with_buildings = false, float g
     std::string vehicles;
     std::string physics;
     const auto place_vehicle = [&](uint32 pointer, sint32 preset, float x) {
+        const auto saved_weapon = weapon_angles ?
+            Chunk(923991633, Micro(5, 0.05f) + Micro(6, -0.08f), false) +
+                Chunk(418001842, Micro(1, std::array<float, 3>{0, 2, 1}), false) : "";
         vehicles += Chunk(CHUNKID_GAME_OBJECT_VEHICLE, Chunk(0x00100101,
             Chunk(910991407, Micro(2, preset), false) +
             Chunk(207011214, Micro(1, sint32{PLAYERTYPE_NEUTRAL}), false) +
             Chunk(910991146, Micro(10, pointer), false) +
             Chunk(914991020, Micro(3, 125.0f) + Micro(4, 125.0f) + Micro(5, sint32{17}) +
                 Micro(6, 50.0f) + Micro(7, 50.0f) + Micro(8, sint32{23}) +
-                Micro(13, 0.5f) + Micro(14, 15.0f), false)));
+                Micro(13, 0.5f) + Micro(14, 15.0f), false) + saved_weapon));
         const std::array<float, 12> transform{1, 0, 0, x, 0, 1, 0, 2, 0, 0, 1, preset == 311 ? 0.33f : 0.25f};
         const auto physical = Chunk(0x00100100, Bytes(pointer + uint32{0x28}), false) + Chunk(0x00100101,
             Chunk(0x00660055, Micro(2, pointer), false) + Chunk(0x00660056,
@@ -376,7 +401,7 @@ void Check_Soldier_Simulation(const HeadlessCollision &collision)
         "A soldier who walks off the terrain should fall");
 }
 
-enum class VehicleArmament { None, Standard, Burst, Piercing, Burn, BurnImmune };
+enum class VehicleArmament { None, Standard, Burst, Piercing, Burn, BurnImmune, Turret };
 
 std::string Definitions(bool with_repair_weapon = false, VehicleArmament vehicle_armament = VehicleArmament::None)
 {
@@ -479,8 +504,11 @@ std::string Definitions(bool with_repair_weapon = false, VehicleArmament vehicle
     const std::array<float, 15> entry_zone{1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1.4f, 1.1f, 1.0f};
     const std::array<float, 12> exit_transform{1, 0, 0, 0.5f, 0, 1, 0, -0.65f, 0, 0, 1, 0};
     const auto vehicle = [&](sint32 preset, sint32 type) {
+        const auto limits = vehicle_armament == VehicleArmament::Turret ?
+            Micro(1, 0.25f) + Micro(2, -0.2f) + Micro(3, 0.15f) + Micro(4, 0.5f) +
+                Micro(5, -0.3f) + Micro(6, 0.4f) : "";
         const auto armament = vehicle_armament != VehicleArmament::None && preset == 310 ?
-            Chunk(418001830, Micro(11, sint32{602}) + Micro(12, sint32{burst ? 16 : 6}), false) : "";
+            Chunk(418001830, limits + Micro(11, sint32{602}) + Micro(12, sint32{burst ? 16 : 6}), false) : "";
         return Chunk(CHUNKID_GAME_OBJECT_DEF_VEHICLE, Chunk(0x00100101,
             Chunk(0x100, Micro(1, preset), false) +
             armament +
@@ -892,6 +920,7 @@ struct Join_Client_State {
     struct VehicleFrame {
         Vector3 Position;
         Vector3 Velocity;
+        Vector3 Target;
         float Yaw;
         float YawRate;
         bool Engine;
@@ -1167,7 +1196,7 @@ void Read_Vehicle_Frequent(cPacket &packet, Join_Client_State &client, int objec
     frame.YawRate = scaled(12, 20);
     frame.DriverIsGunner = Field<bool>(packet);
     Check(!Field<bool>(packet), "Unexpected vehicle host bone");
-    Read_Join_Position(packet, client.MapCRC);
+    frame.Target = Read_Join_Position(packet, client.MapCRC);
     ULONG bits;
     packet.Get_Bits(bits, ControlClass::NUM_BOOLEAN_CONTINUOUS);
     frame.Fire = bits;
@@ -2580,6 +2609,51 @@ void Check_Vehicle_Combat(const HeadlessCollision &collision, HeadlessJoinData d
         "The late joiner received an obsolete vehicle or soldier state");
 }
 
+void Check_Vehicle_Weapon_Mount(const HeadlessCollision &collision)
+{
+    const auto &vehicle = collision.Level().Vehicles().front();
+    const auto &mount = collision.Vehicle_Weapon_Mount(0);
+    Check(vehicle.WeaponTurn.Rate == 0.5f && vehicle.WeaponTurn.Minimum == -0.3f && vehicle.WeaponTurn.Maximum == 0.4f &&
+        vehicle.WeaponTilt.Rate == 0.25f && vehicle.WeaponTilt.Minimum == -0.2f && vehicle.WeaponTilt.Maximum == 0.15f &&
+        vehicle.SavedTurretTurn == 0.05f && vehicle.SavedBarrelTilt == -0.08f &&
+        vehicle.SavedTarget == Vector3(0, 2, 1), "The placed vehicle lost its weapon limits or saved aim");
+
+    Matrix3D pose(true);
+    pose.Rotate_Z(0.5f);
+    pose.Set_Translation(Vector3(3, -7, 2));
+    const HeadlessCollision::VehicleWeaponMount::Angles angles{0.25f, 0.1f};
+    Matrix3D expected = pose;
+    expected.Translate(Vector3(0.2f, 0, 0.8f));
+    expected.Rotate_Z(angles.Turn);
+    expected.Translate(Vector3(0.4f, 0.2f, 0));
+    expected.Rotate_Y(-angles.Tilt);
+    expected.Translate(Vector3(0.4f, -0.2f, 0));
+    const auto primary = mount.Muzzle_Transform(1, pose, angles);
+    const auto fixed = mount.Muzzle_Transform(3, pose, angles);
+    Check(primary && (primary->Get_Translation() - expected.Get_Translation()).Length() < 0.0001f &&
+        (primary->Get_X_Vector() - expected.Get_X_Vector()).Length() < 0.0001f,
+        "The primary muzzle did not follow both the turret and barrel");
+    Check(fixed && (fixed->Get_Translation() - pose * Vector3(0.7f, -0.8f, 0.6f)).Length() < 0.0001f &&
+        (fixed->Get_X_Vector() - pose.Get_X_Vector()).Length() < 0.0001f,
+        "The fixed secondary muzzle followed a controlled bone");
+
+    HeadlessCollision::VehicleWeaponMount::Angles tracked;
+    const auto above = pose * Vector3(2, 5, 3);
+    mount.Advance_Aim(vehicle, pose, above, 0.2f, tracked);
+    Check(std::abs(tracked.Turn - 0.1f) < 0.0001f && std::abs(tracked.Tilt - 0.05f) < 0.0001f,
+        "Turret turn or barrel tilt ignored its original speed");
+    for (int step = 0; step < 10; ++step) {
+        mount.Advance_Aim(vehicle, pose, above, 0.2f, tracked);
+    }
+    Check(tracked.Turn == vehicle.WeaponTurn.Maximum && tracked.Tilt == vehicle.WeaponTilt.Maximum,
+        "The weapon mount exceeded the upper angle limits");
+    for (int step = 0; step < 15; ++step) {
+        mount.Advance_Aim(vehicle, pose, pose * Vector3(2, -5, -2), 0.2f, tracked);
+    }
+    Check(tracked.Turn == vehicle.WeaponTurn.Minimum && tracked.Tilt == vehicle.WeaponTilt.Minimum,
+        "The weapon mount exceeded the lower angle limits");
+}
+
 void Check_Vehicle_Weapons(const HeadlessCollision &collision, const HeadlessJoinData &data, VehicleArmament armament)
 {
     FirstJoinClient = {};
@@ -2675,9 +2749,26 @@ void Check_Vehicle_Weapons(const HeadlessCollision &collision, const HeadlessJoi
         };
         return synced(FirstJoinClient) && synced(SecondJoinClient);
     };
+    if (armament == VehicleArmament::Turret) {
+        const auto target = SecondJoinClient.VehicleFrames.at(vehicle).Target;
+        Check((target - Vector3(0, 2, 1)).Length() < 0.2f, "The client did not receive the parked turret target");
+    }
     advance();
     controls(driver_client, driver, true, action, 0);
     pump([&] { return SecondJoinClient.VehicleDriver.at(vehicle) == driver && state(starting_rounds, 100); });
+    if (armament == VehicleArmament::Turret) {
+        controls(driver_client, driver, false, 0, 0, true, 128, {2.9f, 8, 3});
+        pump([&] {
+            const auto aim = SecondJoinClient.VehicleFrames.at(vehicle).Target;
+            return aim.Y > 9 && FirstJoinClient.VehicleFrames.at(vehicle).Target == aim;
+        });
+        controls(driver_client, driver, false, 0, 1);
+        pump([&] { return state(5, 100); }); // The aiming command arrived before the turret could turn.
+        advance();
+        controls(driver_client, driver, false, 0, 1);
+        pump([&] { return state(4, 90); });
+        return;
+    }
     if (armament == VehicleArmament::Burn || armament == VehicleArmament::BurnImmune) {
         const auto burn_mode = [&](int mode) {
             return FirstJoinClient.BurnModes.at(target) == mode && SecondJoinClient.BurnModes.at(target) == mode;
@@ -3437,6 +3528,18 @@ int main(int argc, char **argv)
             }
             Check_Vehicle_Weapons(vehicle_combat_collision, vehicle_weapons_data, armament);
         }
+        Write_Archive(data / "vehicle-turret.mix", {{"OBJECTS.DDB", Definitions(false, VehicleArmament::Turret)},
+            {"TURRET.LDD", Dynamic_Data(2, false, -4.15f, VehicleFixture::Ground, true)},
+            {"COLLIDERS.W3D", Collision_Data(2, true, true)}});
+        const MixArchive turret_archive(data / "vehicle-turret.mix");
+        auto turret_level = HeadlessLevel::Load(vehicles_archive.Find("vehicles.lsd").value(),
+            turret_archive.Find("turret.ldd").value(), turret_archive.Find("objects.ddb").value(), std::nullopt);
+        const auto turret_collision = HeadlessCollision::Load(std::move(turret_level),
+            [&](const std::string &name) { return turret_archive.Find(name); }, vehicles_archive.Find("vehicles.dep"));
+        Check_Vehicle_Weapon_Mount(turret_collision);
+        const auto turret_join_data = Load_Headless_Join_Data(838, charge_armor, core.Find("strings.tdb").value(),
+            turret_archive.Find("objects.ddb").value(), std::nullopt, [](const std::string &) { return std::nullopt; });
+        Check_Vehicle_Weapons(turret_collision, turret_join_data, VehicleArmament::Turret);
         Check_Proximity_Combat(vehicle_combat_collision, proximity_join_data);
         const auto repair_mine_data = Load_Headless_Join_Data(838, repair_armor, core.Find("strings.tdb").value(),
             repair_archive.Find("objects.ddb").value(), std::nullopt, [](const std::string &) { return std::nullopt; },

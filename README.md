@@ -201,6 +201,12 @@ disconnects descends with its engine off.
 Mobile vehicles load their weapons and starting ammunition from the original
 presets. The driver fires when seat two is empty and can reclaim the weapon
 using the original gunner toggle. Otherwise, the occupant of seat two fires.
+Turret turn and barrel elevation follow the original preset speeds and
+limits. The server reads the W3D turret and barrel hierarchy so each shot
+leaves its actual muzzle. Fixed mounts, including the Orca's rocket tubes,
+stay aligned with the chassis. Map-placed vehicles retain their saved weapon
+angles and aim. The server sends the aim point in the original vehicle
+update so clients can move the turret with their existing animation code.
 The server tracks ammunition and reloads and resolves vehicle rounds
 against map geometry, vehicles and soldiers, including explosive impacts.
 Guided rounds use the original launch pivots and ammunition turn rates. At
@@ -226,8 +232,7 @@ and retains the original damage owner. Burn damage uses the ordinary armor,
 scoring and kill rules. While a soldier is seated, the timer advances and
 the vehicle protects the soldier from the burn. The original soldier update
 also carries the current burn mode for active clients and late joiners.
-Other special damage modes and the original turret traverse limits and
-animation still need to be ported.
+Other special damage modes still need to be ported.
 
 Infantry weapons and nearby C4 explosions damage placed ground vehicles and
 VTOL aircraft according to the vehicle's saved armor. Repair guns restore
@@ -300,7 +305,9 @@ projectile and ammunition counts. The penetration case checks hard shields,
 continued travel when a shield breaks, the per-projectile target limit, and
 single-hit behavior across simulation ticks. The burn case checks skin
 immunity, damage and ownership after re-ignition, replication to a late
-joiner, and expiration. Two original EA 1.038
+joiner, and expiration. The turret case checks saved angles, the W3D muzzle
+hierarchy, turn and elevation speeds and limits, and the path of a shot
+while the turret is still turning. Two original EA 1.038
 clients received the same damage updates when the Nod Buggy and GDI Humvee
 fired in the open and the GDI Orca fired its rockets and secondary machine gun
 while hovering on `C&C_Walls_Flying.mix`.

@@ -40,7 +40,10 @@ constexpr uint32 AggregateDefinitionVariables = 8281442;
 constexpr uint32 GameObjectVariables = 910991407;
 constexpr uint32 PhysicalObjectVariables = 910991146;
 constexpr uint32 PhysicalDefinitionVariables = 909991657;
+constexpr uint32 ArmedDefinitionVariables = 418001830;
+constexpr uint32 ArmedObjectVariables = 418001842;
 constexpr uint32 VehicleDefinitionVariables = 930991657;
+constexpr uint32 VehicleObjectVariables = 923991633;
 constexpr uint32 TransitionVariables = 0x11051106;
 
 // PhysicsSceneClass and AABTreeCullSystemClass chunk IDs.
@@ -113,6 +116,8 @@ struct VehicleDefinition {
     int KilledExplosion = 0;
     std::vector<OBBoxClass> Entrances;
     std::vector<Vector3> Exits;
+    HeadlessLevel::VehicleWeaponAxis WeaponTurn;
+    HeadlessLevel::VehicleWeaponAxis WeaponTilt;
 };
 
 struct MapDefinitions {
@@ -136,6 +141,17 @@ void Read_Vehicle_Definition(LevelReader &reader, int &definition_id, VehicleDef
                     vehicle.Seats = reader.Value<sint32>();
                 } else if (part == PhysicalDefinitionVariables && field == 20) {
                     vehicle.KilledExplosion = reader.Value<sint32>();
+                }
+            });
+        } else if (part == ArmedDefinitionVariables) {
+            reader.Each_Micro([&](uint32 field) {
+                switch (field) {
+                case 1: vehicle.WeaponTilt.Rate = reader.Value<float>(); break;
+                case 2: vehicle.WeaponTilt.Minimum = reader.Value<float>(); break;
+                case 3: vehicle.WeaponTilt.Maximum = reader.Value<float>(); break;
+                case 4: vehicle.WeaponTurn.Rate = reader.Value<float>(); break;
+                case 5: vehicle.WeaponTurn.Minimum = reader.Value<float>(); break;
+                case 6: vehicle.WeaponTurn.Maximum = reader.Value<float>(); break;
                 }
             });
         } else if (part == TransitionVariables) {
@@ -390,6 +406,8 @@ void Read_Vehicle_Parts(LevelReader &reader, SavedVehicle &vehicle, int depth = 
         case DamageableVariables:
         case PhysicalObjectVariables:
         case DefenseVariables:
+        case ArmedObjectVariables:
+        case VehicleObjectVariables:
             reader.Each_Micro([&](uint32 field) {
                 if (part == GameObjectVariables && field == 2) {
                     vehicle.State.DefinitionId = reader.Value<sint32>();
@@ -397,6 +415,16 @@ void Read_Vehicle_Parts(LevelReader &reader, SavedVehicle &vehicle, int depth = 
                     vehicle.State.PlayerType = reader.Value<sint32>();
                 } else if (part == PhysicalObjectVariables && field == 10) {
                     vehicle.PhysicsPointer = reader.Value<uint32>();
+                } else if (part == ArmedObjectVariables && field == 1) {
+                    const auto target = reader.Value<IOVector3Struct>();
+                    reader.Require(Is_Finite(target), "Invalid saved vehicle target");
+                    if (Vector(target) != Vector3(0, 0, 0)) {
+                        vehicle.State.SavedTarget = Vector(target);
+                    }
+                } else if (part == VehicleObjectVariables && field == 5) {
+                    vehicle.State.SavedTurretTurn = reader.Value<float>();
+                } else if (part == VehicleObjectVariables && field == 6) {
+                    vehicle.State.SavedBarrelTilt = reader.Value<float>();
                 } else if (part == DefenseVariables) {
                     switch (field) {
                     case 3: vehicle.State.Health = reader.Value<float>(); break;
@@ -648,6 +676,15 @@ void HeadlessLevel::Load_Dynamic(const GameDataFile &data, const GameDataFile &d
             vehicle.Transform = part->second.Transform;
             vehicle.Seats = definition->second.Seats;
             vehicle.KilledExplosion = definition->second.KilledExplosion;
+            vehicle.WeaponTurn = definition->second.WeaponTurn;
+            vehicle.WeaponTilt = definition->second.WeaponTilt;
+            const auto valid_axis = [](const VehicleWeaponAxis &axis) {
+                return std::isfinite(axis.Rate) && axis.Rate >= 0 && std::isfinite(axis.Minimum) &&
+                    std::isfinite(axis.Maximum) && axis.Minimum <= axis.Maximum;
+            };
+            reader.Require(valid_axis(vehicle.WeaponTurn) && valid_axis(vehicle.WeaponTilt) &&
+                std::isfinite(vehicle.SavedTurretTurn) && std::isfinite(vehicle.SavedBarrelTilt),
+                "Invalid vehicle weapon angles");
             vehicle.UsesVehiclePhysics = definition->second.Kind != VehicleDefinition::Turret;
             vehicle.Tracked = definition->second.Kind == VehicleDefinition::Tank;
             vehicle.Aircraft = definition->second.Kind == VehicleDefinition::Flying;

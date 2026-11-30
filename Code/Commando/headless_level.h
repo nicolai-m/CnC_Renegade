@@ -50,6 +50,12 @@ public:
         float DeathPoints = 0;
     };
 
+    struct VehicleWeaponAxis {
+        float Rate = 1;
+        float Minimum = -10000;
+        float Maximum = 10000;
+    };
+
     struct Vehicle {
         int DefinitionId = 0;
         int PlayerType = 0;
@@ -70,6 +76,11 @@ public:
         Matrix3D Transform{true};
         std::vector<OBBoxClass> Entrances;
         std::vector<Vector3> Exits;
+        VehicleWeaponAxis WeaponTurn;
+        VehicleWeaponAxis WeaponTilt;
+        float SavedTurretTurn = 0;
+        float SavedBarrelTilt = 0;
+        std::optional<Vector3> SavedTarget;
     };
 
     struct StaticObject {

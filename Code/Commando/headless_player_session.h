@@ -189,6 +189,8 @@ private:
         WeaponCycle WeaponAction{WeaponState::Ready};
         bool DriverIsGunner = false;
         unsigned ShotsFired = 0;
+        HeadlessCollision::VehicleWeaponMount::Angles Aim;
+        Vector3 Target{0, 0, 0};
     };
 
     struct VehicleExplosion {

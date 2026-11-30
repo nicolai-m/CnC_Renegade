@@ -34,10 +34,30 @@ public:
     };
 
     struct VehicleWeaponMount {
-        std::array<std::optional<Matrix3D>, 4> Muzzles;
-        std::array<bool, 4> RotatesWithTurret{};
-        std::optional<Vector3> Turret;
+        enum class Joint { Turret, Barrel };
+
+        struct Pivot {
+            Matrix3D Transform; // Relative to the nearest controlled bone, or the vehicle root.
+            std::optional<Joint> Parent;
+        };
+
+        struct Angles {
+            float Turn = 0;
+            float Tilt = 0;
+        };
+
+        std::array<std::optional<Pivot>, 2> Joints;
+        std::array<std::optional<Pivot>, 4> Muzzles;
         std::vector<Vector3> Seats;
+        float BarrelOffset = 0;
+
+        void Advance_Aim(const HeadlessLevel::Vehicle &definition, const Matrix3D &pose, const Vector3 &target,
+            float seconds, Angles &angles) const;
+        std::optional<Matrix3D> Muzzle_Transform(std::size_t index, const Matrix3D &pose, const Angles &angles) const;
+
+    private:
+        Matrix3D Pivot_Transform(const Pivot &pivot, const Matrix3D &pose, const Angles &angles) const;
+        Matrix3D Joint_Transform(Joint joint, const Matrix3D &pose, const Angles &angles) const;
     };
 
     static HeadlessCollision Load(HeadlessLevel level, const FindAsset &find_asset,
