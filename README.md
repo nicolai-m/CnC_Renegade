@@ -210,10 +210,13 @@ or unpowered. Destroying a team's last power plant cuts power to its buildings.
 
 Placed VTOL aircraft use the original forward, strafe, lift, and turn inputs.
 With the default keys, Space climbs and C descends. The server simulates flight
-at 50 Hz, applies the W3D hull to static and dynamic contacts, and limits
-movement to the map bounds. Releasing the controls brings the aircraft to a
-hover. Use the action key to disembark after landing. An aircraft whose pilot
-disconnects descends with its engine off.
+at 50 Hz and reads the pitch and roll limits, gains, and damping from the
+original VTOL physics preset. The aircraft pitches with forward and reverse
+input, banks with strafe and turn input, and levels out when those inputs end.
+The rotated W3D hull must clear static and dynamic objects and the map bounds.
+Clients receive the full orientation and angular velocity in the original
+vehicle update. Use the action key to disembark after landing. An aircraft
+whose pilot disconnects descends with its engine off.
 
 Mobile vehicles load their weapons and starting ammunition from the original
 presets. The driver fires when seat two is empty and can reclaim the weapon
@@ -260,8 +263,8 @@ the hull first and then the shield, even when `CanRepairBuildings=no`. At
 zero hull health the server ejects the occupants near the wreck, sends the
 original explosion, and removes the vehicle and its collision box.
 
-Driving and flight use simplified motion models. Suspension, aircraft pitch
-and roll, impact damage and pushing still need to be ported.
+Driving and flight use simplified translational motion models. Suspension,
+impact damage and pushing still need to be ported.
 
 `TimeLimitMinutes` starts counting down when the server starts the loaded map.
 Clients receive the remaining round time when joining and after loading the

@@ -60,6 +60,17 @@ public:
         float Maximum = 10000;
     };
 
+    struct AircraftAttitude {
+        struct Axis {
+            float Limit; // Radians.
+            float Gain = 45.5f;
+            float Damping = 12.75f;
+        };
+        // VTOLVehicleDefClass defaults for maps without a saved physics definition.
+        Axis Pitch{0.2617994f};
+        Axis Roll{0.3490659f};
+    };
+
     struct StationaryDefense {
         float MinimumRange = 0;
         float MaximumRange = 300;
@@ -98,6 +109,7 @@ public:
         std::optional<StationaryDefense> DefenseScript;
         std::optional<std::size_t> ParentBuilding;
         BuildingWeapon Role = BuildingWeapon::GuardGun;
+        AircraftAttitude Attitude;
     };
 
     struct StaticObject {

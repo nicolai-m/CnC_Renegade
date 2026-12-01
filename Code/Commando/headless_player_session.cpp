@@ -2073,9 +2073,9 @@ void HeadlessPlayerSession::Send_Vehicle(std::size_t index, int recipient, BYTE 
         for (int axis = 0; axis < 3; ++axis) {
             write_scaled(VelocityEncoder, state.Velocity[axis]);
         }
-        write_scaled(VehicleAngularVelocityEncoder, 0);
-        write_scaled(VehicleAngularVelocityEncoder, 0);
-        write_scaled(VehicleAngularVelocityEncoder, state.YawRate);
+        for (int axis = 0; axis < 3; ++axis) {
+            write_scaled(VehicleAngularVelocityEncoder, state.AngularVelocity[axis]);
+        }
     }
     packet.Add(vehicle.DriverIsGunner);
     const int gunner_id = Vehicle_Gunner(index);

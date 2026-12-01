@@ -35,7 +35,7 @@ public:
         Matrix3D Transform;
         std::vector<int> Seats; // Peer IDs. An empty seat contains zero.
         Vector3 Velocity{0, 0, 0};
-        float YawRate = 0;
+        Vector3 AngularVelocity{0, 0, 0}; // World-space radians per second.
         Vector3 Input{0, 0, 0}; // Forward, left and up in vehicle space.
         float Steering = 0;
         bool Falling = false;
@@ -78,6 +78,7 @@ private:
         float Speed = 0;
         bool Settled = false;
         bool Active = true;
+        Vector2 TiltRates{0, 0}; // Roll and pitch rates.
     };
 
     OBBoxClass Vehicle_Box(std::size_t index, const Matrix3D &pose) const;
@@ -86,7 +87,7 @@ private:
     CastResultStruct Sweep_Solid(const OBBoxClass &box, const Vector3 &move, unsigned mask,
         std::optional<std::size_t> driver_vehicle = std::nullopt) const;
     std::optional<Matrix3D> Find_Vehicle_Ground(std::size_t index, Matrix3D pose, float drop) const;
-    void Tick_Aircraft(std::size_t index, Vehicle &aircraft);
+    void Tick_Aircraft(std::size_t index, VehicleActor &actor);
     void Tick_Vehicle(std::size_t index, VehicleActor &actor);
     bool Exit_Blocked_By_Infantry(const AABoxClass &bounds) const;
     std::optional<Vector3> Find_Stand_Position(const Vector3 &position, float drop) const;

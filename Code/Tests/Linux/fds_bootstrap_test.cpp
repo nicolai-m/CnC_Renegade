@@ -38,6 +38,7 @@
 #include "obbox.h"
 #include "packetmgr.h"
 #include "playertype.h"
+#include "quat.h"
 #include "w3d_file.h"
 
 namespace {
@@ -294,7 +295,7 @@ std::string Dynamic_Data(float spawn_y = 2, bool with_buildings = false, float g
                 Micro(13, 0.5f) + Micro(14, 15.0f), false) + saved_weapon));
         const std::array<float, 12> transform{1, 0, 0, x, 0, 1, 0, 2, 0, 0, 1, preset == 311 ? 0.33f : 0.25f};
         const auto physical = Chunk(0x00100100, Bytes(pointer + uint32{0x28}), false) + Chunk(0x00100101,
-            Chunk(0x00660055, Micro(2, pointer), false) + Chunk(0x00660056,
+            Chunk(0x00660055, Micro(2, pointer) + Micro(6, sint32{preset == 311 ? 503 : 0}), false) + Chunk(0x00660056,
                 Chunk(0x10000, Chunk(0x00555040, Micro(1, "TEST_CAR") + Micro(2, transform), false))));
         physics += Chunk(0x890101, Chunk(preset == 311 ? 0x2010f : 0x2010a, physical));
     };
@@ -491,6 +492,10 @@ std::string Definitions(bool with_repair_weapon = false, VehicleArmament vehicle
         Chunk(930991701, Micro(1, 10.0f), false)));
     const auto charge_physics = Chunk(0x20506, Chunk(0x00100101,
         Chunk(0x100, Micro(1, sint32{502}), false) + Chunk(0x04486001, Micro(1, 1.5f), false)));
+    const auto aircraft_physics = Chunk(CHUNKID_WWPHYS_BEGIN + 0x50e, Chunk(0x00100101,
+        Chunk(408000936, Chunk(0x100, Micro(1, sint32{503}), false)) +
+        Chunk(408000937, Micro(2, 0.20f) + Micro(3, 0.31f) + Micro(4, 42.0f) +
+            Micro(5, 12.0f) + Micro(6, 40.0f) + Micro(7, 11.0f), false)));
     const auto charge_ammo = Chunk(CHUNKID_AMMO_DEF, Chunk(0x00100101,
         Chunk(1206091430, Chunk(0x100, Micro(1, sint32{642}), false)) +
         Chunk(1206091429, Micro(2, "test\\charge.w3d") + Micro(24, sint32{643}) + Micro(31, sint32{1}) +
@@ -561,7 +566,7 @@ std::string Definitions(bool with_repair_weapon = false, VehicleArmament vehicle
                 Micro(31, sint32{volleys ? 2 : 1}) + Micro(48, volleys ? 10.0f : 2.0f), false)));
     };
     return Chunk(CHUNKID_SAVELOAD_DEFMGR, Chunk(0x101,
-        definition(100, PLAYERTYPE_NOD) + definition(200, PLAYERTYPE_GDI) + vehicle(310, 0) + vehicle(311, 3) +
+        definition(100, PLAYERTYPE_NOD) + definition(200, PLAYERTYPE_GDI) + vehicle(310, 0) + vehicle(311, 3) + aircraft_physics +
         (vehicle_armament == VehicleArmament::Standard ? vehicle(312, 4) : "") +
         (vehicle_armament == VehicleArmament::Obelisk ? vehicle(82080086, 4) : "") +
         building(300, "plant") + building(301, "base") + terminal +
@@ -957,9 +962,11 @@ struct Join_Client_State {
     struct VehicleFrame {
         Vector3 Position;
         Vector3 Velocity;
+        Vector3 AngularVelocity;
         Vector3 Target;
         float Yaw;
-        float YawRate;
+        float Pitch;
+        float Roll;
         bool Engine;
         ULONG Axes;
         int Rounds;
@@ -967,6 +974,7 @@ struct Join_Client_State {
         ULONG Fire;
     };
     std::set<int> StationaryVehicles;
+    std::set<int> Aircraft;
     std::map<int, VehicleFrame> VehicleFrames;
     std::set<int> SeatedSoldiers;
     struct Charge {
@@ -1226,16 +1234,26 @@ void Read_Vehicle_Frequent(cPacket &packet, Join_Client_State &client, int objec
         const float qy = scaled(12, 1);
         const float qz = scaled(12, 1);
         const float qw = scaled(12, 1);
-        Check(std::abs(qx) < 0.001f && std::abs(qy) < 0.001f &&
-            std::abs(qz * qz + qw * qw - 1) < 0.002f, "Unexpected vehicle orientation");
-        frame.Yaw = 2.0f * std::atan2(qz, qw);
+        Check(std::abs(qx * qx + qy * qy + qz * qz + qw * qw - 1) < 0.002f,
+            "The vehicle update lost its unit quaternion");
+        Quaternion rotation(qx, qy, qz, qw);
+        rotation.Normalize();
+        const auto pose = Build_Matrix3D(rotation);
+        const auto nose = pose.Get_X_Vector();
+        frame.Yaw = pose.Get_Z_Rotation();
+        frame.Pitch = std::atan2(-nose.Z, std::hypot(nose.X, nose.Y));
+        frame.Roll = std::atan2(pose.Get_Y_Vector().Z, pose.Get_Z_Vector().Z);
         for (int axis = 0; axis < 3; ++axis) {
             frame.Velocity[axis] = scaled(15, 90);
         }
-        const float roll_rate = scaled(12, 20);
-        const float pitch_rate = scaled(12, 20);
-        Check(std::abs(roll_rate) < 0.01f && std::abs(pitch_rate) < 0.01f, "Unexpected vehicle pitch or roll");
-        frame.YawRate = scaled(12, 20);
+        for (int axis = 0; axis < 3; ++axis) {
+            frame.AngularVelocity[axis] = scaled(12, 20);
+        }
+        if (!client.Aircraft.count(object)) {
+            Check(std::abs(qx) < 0.001f && std::abs(qy) < 0.001f &&
+                std::abs(frame.AngularVelocity.X) < 0.01f && std::abs(frame.AngularVelocity.Y) < 0.01f,
+                "Ground vehicle acquired pitch or roll");
+        }
     }
     frame.DriverIsGunner = Field<bool>(packet);
     Check(!Field<bool>(packet), "Unexpected vehicle host bone");
@@ -1421,6 +1439,7 @@ void Receive_Join_Packet(cPacket &packet, Join_Client_State &client)
         client.VehicleVitals.erase(object);
         client.VehicleFrames.erase(object);
         client.StationaryVehicles.erase(object);
+        client.Aircraft.erase(object);
         client.HiddenWeapons.erase(object);
         client.ObeliskFrames.erase(object);
         client.SeatedSoldiers.erase(object);
@@ -1563,6 +1582,9 @@ void Receive_Join_Packet(cPacket &packet, Join_Client_State &client)
                 "Vehicle creation must carry facing, server ownership and the lock owner");
             if (preset == 82080086) {
                 client.HiddenWeapons.insert(object);
+            }
+            if (preset == 311) {
+                client.Aircraft.insert(object);
             }
             if (preset == 312 || preset == 82080086) {
                 client.StationaryVehicles.insert(object);
@@ -1816,7 +1838,12 @@ void Check_Vehicle_Transport(const HeadlessCollision &collision, const HeadlessJ
         SecondJoinClient.VehicleDriver.at(vehicle) == driver; });
     Check(observer.Engine && observer.Position == start, "Entering should enable the engine at the parked position");
 
-    if (collision.Level().Vehicles().front().Aircraft) {
+    const auto &definition = collision.Level().Vehicles().front();
+    if (definition.Aircraft) {
+        const auto &attitude = definition.Attitude;
+        Check(attitude.Pitch.Limit == 0.20f && attitude.Pitch.Gain == 42 && attitude.Pitch.Damping == 12 &&
+            attitude.Roll.Limit == 0.31f && attitude.Roll.Gain == 40 && attitude.Roll.Damping == 11,
+            "VTOL did not use the aircraft's saved pitch and roll controller");
         const auto ascend = [&](int samples) {
             for (int i = 0; i < samples; ++i) {
                 send_control(first, driver, false, 0, false, 128, false, 255);
@@ -1831,6 +1858,7 @@ void Check_Vehicle_Transport(const HeadlessCollision &collision, const HeadlessJ
         ascend(76);
         pump([&] { return observer.Position.Z > 19.1f && std::abs(observer.Velocity.Z) < 0.015f; });
         Check(observer.Position.Z < 19.53f, "Aircraft hull exceeded the world ceiling");
+        const auto before_strafe = observer.Position;
         const float hover_height = observer.Position.Z;
         for (int i = 0; i < 5; ++i) {
             send_control(first, driver, false, 0, true, 180, true, 128, 0);
@@ -1840,18 +1868,13 @@ void Check_Vehicle_Transport(const HeadlessCollision &collision, const HeadlessJ
         for (int i = 0; i < 15; ++i) {
             session.Advance(100ms);
         }
-        pump([&] { return observer.Velocity.Length2() < 0.0005f && std::abs(observer.YawRate) < 0.015f; });
-        Check(observer.Position.X < start.X - 0.35f && observer.Position.Y < start.Y - 0.35f &&
+        pump([&] {
+            return observer.Velocity.Length2() < 0.0005f && observer.AngularVelocity.Length2() < 0.0005f &&
+                std::abs(observer.Pitch) < 0.01f && std::abs(observer.Roll) < 0.01f;
+        });
+        Check(observer.Position.X < before_strafe.X - 0.35f && observer.Position.Y < before_strafe.Y - 0.35f &&
             observer.Position.Z == hover_height && SecondJoinClient.VehicleDriver.at(vehicle) == driver,
             "Aircraft did not strafe, hover on input timeout, or retain its occupant during flight");
-
-        Connect_Join_Client(late, u"Late", u"testpass", JoinKey, Receive_Late_Join);
-        pump([&] { return LateJoinClient.OptionsTime.has_value(); });
-        Send_Bio(late, u"Late", PLAYERTYPE_NOD, 1, "C&C_Test.mix");
-        pump([&] { return LateJoinClient.GameDataTime && LateJoinClient.VehicleDriver.count(vehicle); });
-        Check(LateJoinClient.SeatedSoldiers.count(driver) && LateJoinClient.VehicleDriver.at(vehicle) == driver &&
-            LateJoinClient.VehicleFrames.at(vehicle).Position == observer.Position,
-            "Late join missed the airborne position or the seated pilot");
 
         for (int i = 0; i < 75; ++i) {
             send_control(first, driver, false, 0, false, 128, false, 0);
@@ -1863,11 +1886,39 @@ void Check_Vehicle_Transport(const HeadlessCollision &collision, const HeadlessJ
         session.Advance(100ms);
         send_control(first, driver, false, action);
         pump([&] { return SecondJoinClient.VehicleDriver.at(vehicle) == driver; });
-        ascend(14);
-        pump([&] { return observer.Position.Z > 2.0f; });
-        const auto abandoned_pose = observer.Position;
+        ascend(24);
+        for (int i = 0; i < 6; ++i) {
+            send_control(first, driver, false, 0, true);
+        }
+        pump([&] {
+            const auto &pilot = FirstJoinClient.VehicleFrames.at(vehicle);
+            return observer.Position.Z > 3 && observer.Pitch > 0.08f && observer.Pitch < attitude.Pitch.Limit &&
+                std::abs(observer.Roll) < 0.01f && observer.AngularVelocity.Y > 0.12f &&
+                pilot.Pitch == observer.Pitch && pilot.AngularVelocity == observer.AngularVelocity;
+        });
+
+        Connect_Join_Client(late, u"Late", u"testpass", JoinKey, Receive_Late_Join);
+        pump([&] { return LateJoinClient.OptionsTime.has_value(); });
+        Send_Bio(late, u"Late", PLAYERTYPE_NOD, 1, "C&C_Test.mix");
+        pump([&] { return LateJoinClient.GameDataTime && LateJoinClient.VehicleDriver.count(vehicle); });
+        const auto &late_frame = LateJoinClient.VehicleFrames.at(vehicle);
+        Check(LateJoinClient.SeatedSoldiers.count(driver) && LateJoinClient.VehicleDriver.at(vehicle) == driver &&
+            late_frame.Position == observer.Position && late_frame.Pitch == observer.Pitch &&
+            late_frame.AngularVelocity == observer.AngularVelocity,
+            "Late join missed the aircraft's pitch, angular velocity or seated pilot");
+
+        for (int i = 0; i < 9; ++i) {
+            send_control(first, driver, false, 0, true, 0, true);
+        }
+        pump([&] {
+            const auto &rate = observer.AngularVelocity;
+            const float forward_rate = rate.X * std::cos(observer.Yaw) + rate.Y * std::sin(observer.Yaw);
+            return observer.Pitch < -0.07f && observer.Roll > 0.15f && observer.Roll < attitude.Roll.Limit &&
+                forward_rate > 0.15f && rate.Z < -0.5f;
+        });
         join.Disconnected(1);
         pump([&] { return SecondJoinClient.Deleted.count(driver) && !observer.Engine; });
+        const auto abandoned_pose = observer.Position;
         float descent_speed = 0;
         for (int i = 0; i < 30; ++i) {
             session.Advance(100ms);
@@ -1875,7 +1926,8 @@ void Check_Vehicle_Transport(const HeadlessCollision &collision, const HeadlessJ
             descent_speed = std::min(descent_speed, observer.Velocity.Z);
         }
         pump([&] { return observer.Position.Z < 0.42f && std::abs(observer.Velocity.Z) < 0.015f; });
-        Check(descent_speed < -2 && observer.Position.Z > 0.18f && SecondJoinClient.VehicleDriver.at(vehicle) == -1,
+        Check(descent_speed < -2 && observer.Position.Z > 0.18f && SecondJoinClient.VehicleDriver.at(vehicle) == -1 &&
+            observer.AngularVelocity.Length2() < 0.0005f && std::abs(observer.Pitch) < 0.04f && std::abs(observer.Roll) < 0.04f,
             "Unpiloted aircraft failed to come down to the floor");
         Check(observer.Position.X == abandoned_pose.X && observer.Position.Y == abandoned_pose.Y,
             "Unpiloted aircraft drifted from its landing position");
@@ -1910,7 +1962,7 @@ void Check_Vehicle_Transport(const HeadlessCollision &collision, const HeadlessJ
         session.Advance(100ms);
     }
     pump([&] { return LateJoinClient.SeatedSoldiers.count(passenger); });
-    Check(observer.Position == at_wall && observer.Yaw == at_wall_yaw && std::abs(observer.YawRate) < 0.015f,
+    Check(observer.Position == at_wall && observer.Yaw == at_wall_yaw && std::abs(observer.AngularVelocity.Z) < 0.015f,
         "A passenger steered the vehicle");
 
     LoadingJoinClient = {};
@@ -1930,11 +1982,13 @@ void Check_Vehicle_Transport(const HeadlessCollision &collision, const HeadlessJ
     for (int i = 0; i < 7; ++i) {
         send_control(first, driver, false, 0, true, 255, true);
     }
-    pump([&] { return observer.Position.X < at_wall.X - 0.22f && observer.Yaw < -0.08f && observer.YawRate < -0.1f; });
+    pump([&] {
+        return observer.Position.X < at_wall.X - 0.22f && observer.Yaw < -0.08f && observer.AngularVelocity.Z < -0.1f;
+    });
     for (int i = 0; i < 13; ++i) {
         session.Advance(100ms);
     }
-    pump([&] { return observer.Velocity.Length2() < 0.0005f && std::abs(observer.YawRate) < 0.015f; });
+    pump([&] { return observer.Velocity.Length2() < 0.0005f && std::abs(observer.AngularVelocity.Z) < 0.015f; });
     const auto stopped = observer.Position;
     const float stopped_yaw = observer.Yaw;
     send_control(second, driver, false, 0, true, 0);
