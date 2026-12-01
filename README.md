@@ -242,14 +242,17 @@ the target's skin and remaining shield against `[Soft_Armor]` in
 `armor.ini`. A hard target or static obstacle stops the projectile, and
 the server tracks already penetrated objects across simulation ticks.
 
-Infantry can catch fire after a damaging hit. The server reads the original
-`Fire` and `CNC_Fire` probabilities, durations, damage rates, warheads and
-skin immunities from `armor.ini`. A hit of the same mode renews the timer
-and retains the original damage owner. Burn damage uses the ordinary armor,
-scoring and kill rules. While a soldier is seated, the timer advances and
-the vehicle protects the soldier from the burn. The original soldier update
-also carries the current burn mode for active clients and late joiners.
-Other special damage modes still need to be ported.
+Infantry supports the original multiplayer special damage modes
+`Fire`, `Chem`, `Electric`, `CNC_Fire` and `CNC_Chem`. The server reads
+their probabilities, durations, damage rates, warheads, skin immunities and
+configured periodic explosions from `armor.ini`. A hit of the same mode
+renews the timer and retains the original damage owner. A new mode replaces
+the current effect. The ordinary armor, scoring and kill rules apply to
+damage over time. While a soldier is seated, the timer advances and the
+vehicle protects the soldier from the periodic damage. The original soldier
+update carries the current mode to active clients and late joiners. Infantry
+weapons such as the Chem Sprayer use their preset projectile count and
+soft-armor penetration.
 
 Infantry weapons and nearby C4 explosions damage placed ground vehicles and
 VTOL aircraft according to the vehicle's saved armor. Repair guns restore

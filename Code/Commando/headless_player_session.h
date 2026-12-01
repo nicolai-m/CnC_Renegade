@@ -68,8 +68,8 @@ private:
         }
     };
 
-    struct ActiveBurn {
-        const HeadlessBurnRule *Rule;
+    struct ActiveSpecialDamage {
+        const HeadlessSpecialDamageRule *Rule;
         int ShooterObject;
         int ShooterTeam;
         double Remaining;
@@ -102,7 +102,7 @@ private:
         bool DefenseChanged = false;
         std::optional<std::size_t> Vehicle;
         Vector3 VehicleExit{0, 0, 0};
-        std::optional<ActiveBurn> Burn;
+        std::optional<ActiveSpecialDamage> SpecialDamage;
     };
 
     struct Offense {
@@ -258,9 +258,9 @@ private:
         const std::vector<int> &pierced_objects = {}) const;
     std::optional<VehicleIntersection> Cast_Vehicles(const LineSegClass &ray, float limit,
         std::optional<std::size_t> ignored_vehicle = std::nullopt, const std::vector<int> &pierced_objects = {}) const;
-    void Apply_Soldier_Damage(int player_id, Peer &peer, const Offense &attack, bool check_ignition = true);
-    void Ignite_Soldier(Peer &peer, const Offense &attack);
-    void Advance_Burns(double seconds);
+    void Apply_Soldier_Damage(int player_id, Peer &peer, const Offense &attack, bool check_special_damage = true);
+    void Start_Special_Damage(Peer &peer, const Offense &attack);
+    void Advance_Special_Damage(double seconds);
     void Apply_Vehicle_Damage(std::size_t index, const Offense &attack);
     void Apply_Building_Damage(std::size_t index, bool mct, const Offense &attack);
     bool Apply_Charge_Damage(Charge &charge, const Offense &attack);
@@ -303,7 +303,7 @@ private:
     std::array<cEncoderTypeEntry, 3> PositionEncoders;
     std::map<int, Peer> Peers;
     const HeadlessArmorTable *Armor = nullptr;
-    const std::map<unsigned, HeadlessBurnRule> *BurnRules = nullptr;
+    const std::map<unsigned, HeadlessSpecialDamageRule> *SpecialDamageRules = nullptr;
     const std::map<int, HeadlessExplosionDefinition> *Explosions = nullptr;
     const std::map<int, HeadlessSpawnWeapon> *VehicleWeapons = nullptr;
     bool FriendlyFire = false;

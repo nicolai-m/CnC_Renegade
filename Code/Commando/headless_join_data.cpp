@@ -318,8 +318,7 @@ void Read_Explosion(BoundedChunkReader &reader, EquipmentDefinitions &equipment)
     HeadlessExplosionDefinition explosion;
     reader.Each_Chunk([&](uint32 id) {
         if (id == ExplosionParent) {
-            std::string name;
-            reader.In_Chunk(DefinitionIdentity, [&] { Read_Identity(reader, explosion.Id, name); });
+            reader.In_Chunk(DefinitionIdentity, [&] { Read_Identity(reader, explosion.Id, explosion.Name); });
         } else if (id == ExplosionVariables) {
             reader.Each_Micro([&](uint32 field) {
                 switch (field) {
@@ -440,7 +439,7 @@ std::optional<HeadlessFireMode> Get_Fire_Mode(const EquipmentDefinitions &equipm
     constexpr int TimedC4Ammo = 2;
     constexpr int ProximityC4Ammo = 3;
     constexpr float MaxShotsPerSecond = 1000;
-    constexpr int MaxVehicleProjectiles = 64;
+    constexpr int MaxProjectilesPerShot = 64;
     const auto def = equipment.Ammo.find(id);
     if (def == equipment.Ammo.end()) {
         return std::nullopt;
@@ -498,7 +497,8 @@ std::optional<HeadlessFireMode> Get_Fire_Mode(const EquipmentDefinitions &equipm
     }
     // Repair ammunition uses the instant bullet path with a signed damage value.
     const auto explosion = equipment.Explosions.find(ammo.Explosion);
-    const bool valid_explosion = ammo.Explosion == 0 || (vehicle &&
+    const bool projectile = vehicle || style == FireStyle::Bullet;
+    const bool valid_explosion = ammo.Explosion == 0 || (projectile &&
         explosion != equipment.Explosions.end() && std::isfinite(explosion->second.Radius) &&
         explosion->second.Radius >= 0 && std::isfinite(explosion->second.Damage) && explosion->second.Damage >= 0 &&
         !armor.empty() && explosion->second.Warhead < armor.front().Warheads.size());
@@ -514,8 +514,8 @@ std::optional<HeadlessFireMode> Get_Fire_Mode(const EquipmentDefinitions &equipm
         std::isfinite(ammo.Range) && ammo.Range > 0 && ammo.Range <= 1000 &&
         std::isfinite(ammo.Speed) && ammo.Speed > 0 &&
         std::isfinite(ammo.Spread) && ammo.Spread >= 0 && ammo.Spread <= 1 &&
-        ammo.Gravity == 0 && ammo.SprayCount <= (vehicle ? MaxVehicleProjectiles : 1) &&
-        (vehicle || ammo.SoftPierceLimit <= 1) && valid_tracking && valid_explosion) {
+        ammo.Gravity == 0 && ammo.SprayCount <= (projectile ? MaxProjectilesPerShot : 1) &&
+        (projectile || ammo.SoftPierceLimit <= 1) && valid_tracking && valid_explosion) {
         mode.Bullet = HeadlessBulletDefinition{ammo.Damage, static_cast<unsigned>(ammo.Warhead),
             ammo.Range, ammo.Speed, ammo.Spread, ammo.Explosion, {}, std::max(1, ammo.SprayCount),
             std::max(1, ammo.SoftPierceLimit)};
@@ -632,11 +632,12 @@ void Load_Starting_Weapons(const Record &record, const EquipmentDefinitions &equ
             constexpr int HandgunStyle = 5;
             constexpr int C4Style = 0;
             const bool c4 = def.Style == C4Style;
-            const bool repair = def.Style == HipStyle;
-            if (spawn.ClipSize != 0 && (def.Style == RifleStyle || def.Style == HandgunStyle || repair || c4)) {
-                const auto style = repair ? FireStyle::RepairBeam : (c4 ? FireStyle::C4 : FireStyle::Bullet);
+            const bool hip = def.Style == HipStyle;
+            if (spawn.ClipSize != 0 && (def.Style == RifleStyle || def.Style == HandgunStyle || hip || c4)) {
                 const auto ammo = equipment.Ammo.find(def.PrimaryAmmo);
                 if (ammo != equipment.Ammo.end()) {
+                    const bool repair = hip && ammo->second.Beam && ammo->second.Damage < 0;
+                    const auto style = c4 ? FireStyle::C4 : (repair ? FireStyle::RepairBeam : FireStyle::Bullet);
                     const float charge = ammo->second.ChargeSeconds; // WeaponClass uses primary charge for both triggers.
                     spawn.PrimaryFire = Get_Fire_Mode(equipment, armor, def.PrimaryAmmo, charge, style);
                     // C4 uses secondary input for the one-shot weapon-use action.

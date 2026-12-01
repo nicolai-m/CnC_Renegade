@@ -401,7 +401,8 @@ void Check_Chunks(const GameDataFile &data, const std::string &name)
 
 struct ArmorData {
     HeadlessArmorTable Types;
-    std::map<unsigned, HeadlessBurnRule> BurnRules;
+    std::map<unsigned, HeadlessSpecialDamageRule> SpecialDamageRules;
+    std::map<unsigned, std::string> PeriodicExplosions;
 };
 
 ArmorData Load_Armor(const GameDataFile &armor)
@@ -448,8 +449,10 @@ ArmorData Load_Armor(const GameDataFile &armor)
         }
         result.Types.push_back(std::move(type));
     }
-    const std::pair<std::string, HeadlessBurnMode> modes[]{
-        {"fire", HeadlessBurnMode::Fire}, {"cnc_fire", HeadlessBurnMode::CncFire}};
+    const std::pair<std::string, HeadlessSpecialDamageMode> modes[]{
+        {"fire", HeadlessSpecialDamageMode::Fire}, {"chem", HeadlessSpecialDamageMode::Chem},
+        {"electric", HeadlessSpecialDamageMode::Electric}, {"cnc_fire", HeadlessSpecialDamageMode::CncFire},
+        {"cnc_chem", HeadlessSpecialDamageMode::CncChem}};
     for (const auto &[name, mode] : modes) {
         const auto section = "special_damage_" + name;
         const float duration = coefficient(section, "duration", 0);
@@ -461,6 +464,7 @@ ArmorData Load_Armor(const GameDataFile &armor)
         const auto found = std::find(warheads.begin(), warheads.end(), tick_warhead);
         const unsigned damage_warhead = found == warheads.end() ? 0 : static_cast<unsigned>(found - warheads.begin());
         const auto impervious = names("impervious_" + name);
+        const auto explosion = Fold_Ascii(get(section, "explosion"));
         std::vector<bool> immune_skins;
         for (const auto &armor_name : armor_names) {
             immune_skins.push_back(std::find(impervious.begin(), impervious.end(), armor_name) != impervious.end());
@@ -468,8 +472,11 @@ ArmorData Load_Armor(const GameDataFile &armor)
         for (unsigned i = 0; i < warheads.size(); ++i) {
             if (Fold_Ascii(get("special_damage_type", warheads[i])) == name) {
                 const float probability = coefficient("special_damage_probability", warheads[i], 0);
-                result.BurnRules.emplace(i, HeadlessBurnRule{mode, duration, damage, damage_warhead,
+                result.SpecialDamageRules.emplace(i, HeadlessSpecialDamageRule{mode, duration, damage, damage_warhead,
                     std::clamp(probability, 0.0f, 1.0f), immune_skins});
+                if (!explosion.empty()) {
+                    result.PeriodicExplosions.emplace(i, explosion);
+                }
             }
         }
     }
@@ -525,7 +532,14 @@ std::vector<HeadlessMap> Load_Game_Data(const fs::path &directory, const Setting
             if (settings.ClientBuild) {
                 join = Load_Headless_Join_Data(*settings.ClientBuild, armor_rules.Types, strings, definitions,
                     map_definitions, find_core, settings.SpawnCharacter);
-                join.BurnRules = armor_rules.BurnRules;
+                join.SpecialDamageRules = armor_rules.SpecialDamageRules;
+                for (const auto &[warhead, name] : armor_rules.PeriodicExplosions) {
+                    const auto effect = std::find_if(join.Explosions.begin(), join.Explosions.end(),
+                        [&](const auto &entry) { return Fold_Ascii(entry.second.Name) == name; });
+                    if (effect != join.Explosions.end()) {
+                        join.SpecialDamageRules.at(warhead).PeriodicExplosion = effect->first;
+                    }
+                }
             }
             maps.push_back({map, std::move(collision), std::move(join)});
         } catch (const std::runtime_error &error) {

@@ -418,12 +418,13 @@ void Check_Soldier_Simulation(const HeadlessCollision &collision)
         "A soldier who walks off the terrain should fall");
 }
 
-enum class VehicleArmament { None, Standard, Burst, Piercing, Burn, BurnImmune, Turret, Obelisk };
+enum class VehicleArmament { None, Standard, Burst, Piercing, SpecialDamage, SpecialDamageImmune, Turret, Obelisk };
 
 std::string Definitions(bool with_repair_weapon = false, VehicleArmament vehicle_armament = VehicleArmament::None)
 {
     const bool burst = vehicle_armament == VehicleArmament::Burst;
     const bool piercing = vehicle_armament == VehicleArmament::Piercing;
+    const bool special_damage = vehicle_armament == VehicleArmament::SpecialDamage;
     auto definition = [](sint32 id, sint32 team) {
         return Chunk(CHUNKID_SPAWNER_DEF, Chunk(0x00100101,
             Chunk(1013991542, Chunk(0x100, Micro(1, id), false)) +
@@ -510,6 +511,10 @@ std::string Definitions(bool with_repair_weapon = false, VehicleArmament vehicle
         Chunk(1206091430, Chunk(0x100, Micro(1, sint32{648}), false)) +
         Chunk(1206091429, Micro(3, sint32{1}) + Micro(4, -20.0f) + Micro(5, 4.0f) + Micro(6, 400.0f) +
             Micro(48, 2.0f) + Micro(49, uint8{1}), false)));
+    const auto spray_ammo = Chunk(CHUNKID_AMMO_DEF, Chunk(0x00100101,
+        Chunk(1206091430, Chunk(0x100, Micro(1, sint32{655}), false)) +
+        Chunk(1206091429, Micro(4, 2.25f) + Micro(5, 30.0f) + Micro(6, 25.0f) +
+            Micro(11, sint32{5}) + Micro(17, sint32{3}), false)));
     const auto disarm_ammo = Chunk(CHUNKID_AMMO_DEF, Chunk(0x00100101,
         Chunk(1206091430, Chunk(0x100, Micro(1, sint32{650}) + Micro(3, "KilledC4"), false)) +
         Chunk(1206091429, Micro(24, sint32{649}), false)));
@@ -564,7 +569,9 @@ std::string Definitions(bool with_repair_weapon = false, VehicleArmament vehicle
         soldier(402, "CnC_Nod_Engineer_0", 500, 624) + soldier(403, "CnC_GDI_Engineer_0", 501, 624) +
         soldier(404, "CnC_Nod_Technician_0", 500, 0) + soldier(405, "CnC_GDI_Engineer_2SF", 501, 0) +
         physics(500, "test\\soldier0.w3d") + physics(501, "test\\soldier1.w3d") +
-        weapon(600, 40, 200, 2, 2) + weapon(601, 40, 200, 2, 2) + weapon(610, 12, 100, 1, 5) +
+        weapon(600, 40, 200, 2, 2) +
+        (special_damage ? weapon(601, 40, 200, 2, 3, 655, 655) + spray_ammo : weapon(601, 40, 200, 2, 2)) +
+        weapon(610, 12, 100, 1, 5) +
         weapon(620, 1, 0, 7, 0, 642, 642) + ammo(640, 20, 40.0f) + ammo(641, 7, 400.0f) + powerup +
         weapon(624, 1, 1, 7, 0, 646, 646) + weapon(625, 1, 1, 7, 0, 647, 647) + mine_powerup +
         thrown_charge + charge_physics + charge_ammo + remote_ammo + proximity_ammo + charge_explosion +
@@ -936,7 +943,7 @@ struct Join_Client_State {
     std::map<int, int> Rounds;
     std::map<int, ULONG> FireControls;
     std::map<int, Defense> Vitals;
-    std::map<int, int> BurnModes;
+    std::map<int, int> SpecialDamageModes;
     std::map<int, int> Buildings; // Preset ID to network object ID.
     std::map<int, Defense> BuildingVitals;
     std::map<int, bool> BuildingDestroyed;
@@ -1190,10 +1197,10 @@ void Read_Soldier_Frequent(cPacket &packet, Join_Client_State &client, int objec
             Field<float>(packet);
         }
     }
-    const int burn = Field<bool>(packet) ? Field<int>(packet) : 0;
-    Check((burn == 0 || burn == static_cast<int>(HeadlessBurnMode::Fire) ||
-        burn == static_cast<int>(HeadlessBurnMode::CncFire)) && !Field<bool>(packet), "Unexpected burn mode or host bone");
-    client.BurnModes[object] = burn;
+    const int damage_mode = Field<bool>(packet) ? Field<int>(packet) : 0;
+    Check(damage_mode >= 0 && damage_mode <= static_cast<int>(HeadlessSpecialDamageMode::CncChem) &&
+        !Field<bool>(packet), "Unexpected special damage mode or host bone");
+    client.SpecialDamageModes[object] = damage_mode;
     Read_Join_Position_Y(packet, client.MapCRC); // Target position.
     packet.Get_Bits(bits, ControlClass::NUM_BOOLEAN_CONTINUOUS);
     client.FireControls[object] = bits;
@@ -3033,28 +3040,39 @@ void Check_Vehicle_Weapons(const HeadlessCollision &collision, const HeadlessJoi
         pump([&] { return state(4, 90); });
         return;
     }
-    if (armament == VehicleArmament::Burn || armament == VehicleArmament::BurnImmune) {
-        const auto burn_mode = [&](int mode) {
-            return FirstJoinClient.BurnModes.at(target) == mode && SecondJoinClient.BurnModes.at(target) == mode;
+    if (armament == VehicleArmament::SpecialDamage || armament == VehicleArmament::SpecialDamageImmune) {
+        const auto has_damage_mode = [&](int mode) {
+            return FirstJoinClient.SpecialDamageModes.at(target) == mode && SecondJoinClient.SpecialDamageModes.at(target) == mode;
         };
-        const int flame = static_cast<int>(HeadlessBurnMode::CncFire);
+        const auto &rule = data.SpecialDamageRules.at(0);
+        const int damage_mode = static_cast<int>(rule.Mode);
         controls(driver_client, driver, false, 0, 1, false);
         session.Advance(20ms);
         for (int tick = 0; tick < 30; ++tick) {
             session.Advance(20ms);
         }
-        if (armament == VehicleArmament::BurnImmune) {
-            pump([&] { return state(5, 90) && burn_mode(0); });
-            Check(session.Take_Combat_Hits().size() == 1, "Fire immunity blocked the direct hit or allowed burn damage");
+        if (armament == VehicleArmament::SpecialDamageImmune) {
+            pump([&] { return state(5, 90) && has_damage_mode(0); });
+            Check(session.Take_Combat_Hits().size() == 1, "Skin immunity blocked the direct hit or allowed special damage");
             return;
         }
-        pump([&] { return state(5, 84) && burn_mode(flame); });
+        if (rule.PeriodicExplosion) {
+            pump([&] { return state(5, 88) && has_damage_mode(damage_mode); });
+            const auto hits = session.Take_Combat_Hits();
+            Check(hits.size() == 2 && hits.front().ShooterSoldier == driver && hits.back().ShooterSoldier == 0 &&
+                hits.back().VictimPeer == 2, "The periodic explosion did not apply one unowned hit");
+            advance();
+            pump([&] { return state(5, 88) && has_damage_mode(0); });
+            Check(session.Take_Combat_Hits().empty(), "Periodic damage continued after expiry");
+            return;
+        }
+        pump([&] { return state(5, 84) && has_damage_mode(damage_mode); });
         LateJoinClient.JoiningActiveCombat = true;
         Connect_Join_Client(gunner_client, u"Late", u"testpass", JoinKey, Receive_Late_Join);
         pump([&] { return LateJoinClient.OptionsTime.has_value(); });
         Send_Bio(gunner_client, u"Late", PLAYERTYPE_NOD, 1, "C&C_Test.mix");
         pump([&] { return LateJoinClient.GameDataTime.has_value(); });
-        Check(LateJoinClient.BurnModes.at(target) == flame, "A late joiner did not see the current burn");
+        Check(LateJoinClient.SpecialDamageModes.at(target) == damage_mode, "A late joiner did not see the current special damage mode");
 
         const int gunner = LateJoinClient.Soldiers.at(3);
         controls(gunner_client, gunner, true, action, 0, false);
@@ -3063,16 +3081,16 @@ void Check_Vehicle_Weapons(const HeadlessCollision &collision, const HeadlessJoi
         for (int tick = 0; tick < 55; ++tick) {
             session.Advance(20ms);
         }
-        pump([&] { return state(4, 64) && burn_mode(0) && LateJoinClient.BurnModes.at(target) == 0; });
+        pump([&] { return state(4, 64) && has_damage_mode(0) && LateJoinClient.SpecialDamageModes.at(target) == 0; });
         const auto hits = session.Take_Combat_Hits();
         Check(std::count_if(hits.begin(), hits.end(), [=](const auto &hit) { return hit.ShooterSoldier == gunner; }) == 1 &&
             std::all_of(hits.begin(), hits.end(), [=](const auto &hit) {
                 return hit.VictimPeer == 2 && !hit.Fatal && (hit.ShooterSoldier == driver || hit.ShooterSoldier == gunner);
-            }), "Refreshing a burn changed its owner or victim");
+            }), "Refreshing special damage changed its owner or victim");
         for (int step = 0; step < 5; ++step) {
             session.Advance(100ms);
         }
-        Check(session.Take_Combat_Hits().empty(), "Burn damage continued after the timer expired");
+        Check(session.Take_Combat_Hits().empty(), "Special damage continued after the timer expired");
         return;
     }
     if (piercing) {
@@ -3774,24 +3792,36 @@ int main(int argc, char **argv)
             [&](const std::string &name) { return vehicles_archive.Find(name); }, vehicles_archive.Find("vehicles.dep"));
         Check_Vehicle_Combat(vehicle_combat_collision, repair_join_data);
         const HeadlessArmorTable piercing_armor{{17, {{0.5f, 0}}, true}, {23, {{2, 1}}}};
-        const HeadlessArmorTable burn_armor{{17, {{0.5f, 0}, {1, 0}}}, {23, {{2, 0}, {1, 0}}}};
-        for (const auto armament : {VehicleArmament::Standard, VehicleArmament::Burst, VehicleArmament::Piercing,
-                VehicleArmament::Burn, VehicleArmament::BurnImmune}) {
+        for (const auto armament : {VehicleArmament::Standard, VehicleArmament::Burst, VehicleArmament::Piercing}) {
             Write_Archive(data / "vehicle-weapons.dbs", {{"OBJECTS.DDB", Definitions(false, armament)}});
             const MixArchive vehicle_weapons_archive(data / "vehicle-weapons.dbs");
-            const bool piercing = armament == VehicleArmament::Piercing;
-            const bool burn = armament == VehicleArmament::Burn || armament == VehicleArmament::BurnImmune;
-            const auto &armor_rules = piercing ? piercing_armor : (burn ? burn_armor : charge_armor);
-            auto vehicle_weapons_data = Load_Headless_Join_Data(838, armor_rules,
-                core.Find("strings.tdb").value(),
+            const auto &armor_rules = armament == VehicleArmament::Piercing ? piercing_armor : charge_armor;
+            const auto vehicle_weapons_data = Load_Headless_Join_Data(838, armor_rules, core.Find("strings.tdb").value(),
                 vehicle_weapons_archive.Find("objects.ddb").value(), std::nullopt,
                 [](const std::string &) { return std::nullopt; });
-            if (burn) {
-                vehicle_weapons_data.BurnRules.emplace(0, HeadlessBurnRule{HeadlessBurnMode::CncFire, 1, 10, 1, 1,
-                    {armament == VehicleArmament::BurnImmune}});
-            }
             Check_Vehicle_Weapons(vehicle_combat_collision, vehicle_weapons_data, armament);
         }
+        Write_Archive(data / "special-damage.dbs", {{"OBJECTS.DDB", Definitions(false, VehicleArmament::SpecialDamage)}});
+        const MixArchive special_damage_archive(data / "special-damage.dbs");
+        const HeadlessArmorTable special_armor{{17, {{0.5f, 0}, {1, 0}}}, {23, {{2, 0}, {1, 0}}}};
+        auto special_data = Load_Headless_Join_Data(838, special_armor, core.Find("strings.tdb").value(),
+            special_damage_archive.Find("objects.ddb").value(), std::nullopt, [](const std::string &) { return std::nullopt; });
+        const auto &starting_weapons = special_data.Soldiers[PLAYERTYPE_GDI].Weapons;
+        const auto sprayer = std::find_if(starting_weapons.begin(), starting_weapons.end(),
+            [](const HeadlessSpawnWeapon &weapon) { return weapon.DefinitionId == 601; });
+        Check(sprayer != starting_weapons.end() && sprayer->PrimaryFire && sprayer->PrimaryFire->Bullet &&
+            sprayer->PrimaryFire->Bullet->ProjectileCount == 5 && sprayer->PrimaryFire->Bullet->SoftPierceLimit == 3,
+            "Hip-fired chemical ammunition lost its projectile count or soft armor penetration");
+        using Mode = HeadlessSpecialDamageMode;
+        for (const auto mode : {Mode::Fire, Mode::CncFire, Mode::Chem, Mode::Electric, Mode::CncChem}) {
+            special_data.SpecialDamageRules[0] = {mode, 1, 10, 1, 1, {false}};
+            Check_Vehicle_Weapons(vehicle_combat_collision, special_data, VehicleArmament::SpecialDamage);
+            special_data.SpecialDamageRules[0].ImmuneSkins[0] = true;
+            Check_Vehicle_Weapons(vehicle_combat_collision, special_data, VehicleArmament::SpecialDamageImmune);
+        }
+        special_data.Explosions.emplace(654, HeadlessExplosionDefinition{654, 0.75f, 2, 1, false});
+        special_data.SpecialDamageRules[0] = {Mode::Electric, 1, 0, 1, 1, {false}, 654};
+        Check_Vehicle_Weapons(vehicle_combat_collision, special_data, VehicleArmament::SpecialDamage);
         Write_Archive(data / "vehicle-turret.mix", {{"OBJECTS.DDB", Definitions(false, VehicleArmament::Turret)},
             {"TURRET.LDD", Dynamic_Data(2, false, -4.15f, VehicleFixture::Ground, true)},
             {"COLLIDERS.W3D", Collision_Data(2, true, true)}});

@@ -36,6 +36,7 @@ struct HeadlessExplosionDefinition {
     float Damage = 0;
     unsigned Warhead = 0;
     bool Scaled = false;
+    std::string Name;
 };
 
 enum class HeadlessChargeTrigger { Remote, Timed, Proximity };
@@ -119,15 +120,17 @@ struct HeadlessArmorType {
 using HeadlessArmorTable = std::vector<HeadlessArmorType>;
 unsigned Headless_Armor_Index(const HeadlessArmorTable &armor, int save_id);
 
-enum class HeadlessBurnMode : int { Fire = 1, CncFire = 4 }; // SoldierGameObj's wire values.
+// SoldierGameObj's multiplayer wire values. Super Fire is assigned by the mission boss.
+enum class HeadlessSpecialDamageMode : int { Fire = 1, Chem = 2, Electric = 3, CncFire = 4, CncChem = 5 };
 
-struct HeadlessBurnRule {
-    HeadlessBurnMode Mode;
+struct HeadlessSpecialDamageRule {
+    HeadlessSpecialDamageMode Mode;
     float Duration;
     float DamagePerSecond;
     unsigned Warhead;
     float Probability;
     std::vector<bool> ImmuneSkins;
+    int PeriodicExplosion = 0;
 };
 
 struct HeadlessJoinData {
@@ -138,7 +141,7 @@ struct HeadlessJoinData {
     std::array<HeadlessSoldierPreset, 2> Soldiers; // Nod, GDI.
     std::map<int, HeadlessExplosionDefinition> Explosions;
     std::map<int, HeadlessSpawnWeapon> VehicleWeapons;
-    std::map<unsigned, HeadlessBurnRule> BurnRules;
+    std::map<unsigned, HeadlessSpecialDamageRule> SpecialDamageRules;
 };
 
 enum class HeadlessSpawnCharacter { Minigunner, Engineer, Technician };
