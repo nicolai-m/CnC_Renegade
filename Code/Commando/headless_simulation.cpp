@@ -42,6 +42,9 @@ constexpr float FlightAcceleration = 15.0f;
 constexpr float FlightVerticalAcceleration = 13.0f;
 constexpr float FlightTurnRate = 1.8f;
 constexpr float AircraftLandingProbe = 0.22f;
+constexpr float MaxSuspensionAcceleration = 50.0f; // WheelClass::Compute_Suspension_Force.
+constexpr float MaxGroundTilt = 0.65f;
+constexpr float MaxGroundTiltRate = 3.0f;
 
 OBBoxClass Oriented(const AABoxClass &box)
 {
@@ -89,6 +92,23 @@ float Step_Aircraft_Tilt(const HeadlessLevel::AircraftAttitude::Axis &axis, floa
     // Implicit integration keeps the spring and damping stable at the server's 50 Hz tick.
     const float gain_step = axis.Gain * TickSeconds;
     return (rate + gain_step * (target - angle)) / (1 + TickSeconds * (axis.Damping + gain_step));
+}
+
+Vector2 Vehicle_Tilt(const Matrix3D &pose)
+{
+    const auto nose = pose.Get_X_Vector();
+    return Vector2(std::atan2(pose.Get_Y_Vector().Z, pose.Get_Z_Vector().Z),
+        std::atan2(-nose.Z, std::hypot(nose.X, nose.Y)));
+}
+
+Matrix3D Tilted_Vehicle_Pose(const Vector3 &position, float yaw, const Vector2 &tilt)
+{
+    Matrix3D pose(true);
+    pose.Rotate_Z(yaw);
+    pose.Rotate_Y(tilt.Y);
+    pose.Rotate_X(tilt.X);
+    pose.Set_Translation(position);
+    return pose;
 }
 
 } // namespace
@@ -392,19 +412,13 @@ void HeadlessSimulation::Tick_Aircraft(std::size_t index, VehicleActor &actor)
     }
 
     const auto &attitude = Collision.get().Level().Vehicles()[index].Attitude;
-    const auto nose = pose.Get_X_Vector();
-    const float pitch = std::atan2(-nose.Z, std::hypot(nose.X, nose.Y));
-    const float roll = std::atan2(pose.Get_Y_Vector().Z, pose.Get_Z_Vector().Z);
+    const auto tilt = Vehicle_Tilt(pose);
     const float target_pitch = aircraft.Input.X * attitude.Pitch.Limit;
     const float target_roll = -std::clamp(aircraft.Input.Y + aircraft.Steering, -1.0f, 1.0f) * attitude.Roll.Limit;
-    actor.TiltRates.Set(Step_Aircraft_Tilt(attitude.Roll, roll, actor.TiltRates.X, target_roll),
-        Step_Aircraft_Tilt(attitude.Pitch, pitch, actor.TiltRates.Y, target_pitch));
+    actor.TiltRates.Set(Step_Aircraft_Tilt(attitude.Roll, tilt.X, actor.TiltRates.X, target_roll),
+        Step_Aircraft_Tilt(attitude.Pitch, tilt.Y, actor.TiltRates.Y, target_pitch));
     if (actor.TiltRates.X != 0 || actor.TiltRates.Y != 0) {
-        Matrix3D tilted(true);
-        tilted.Rotate_Z(yaw);
-        tilted.Rotate_Y(pitch + TickSeconds * actor.TiltRates.Y);
-        tilted.Rotate_X(roll + TickSeconds * actor.TiltRates.X);
-        tilted.Set_Translation(pose.Get_Translation());
+        const auto tilted = Tilted_Vehicle_Pose(pose.Get_Translation(), yaw, tilt + TickSeconds * actor.TiltRates);
         if (can_rotate(tilted)) {
             pose = tilted;
         } else {
@@ -424,6 +438,78 @@ void HeadlessSimulation::Tick_Aircraft(std::size_t index, VehicleActor &actor)
     }
 }
 
+Matrix3D HeadlessSimulation::Step_Ground_Suspension(std::size_t index, VehicleActor &actor, const Matrix3D &ground,
+    float raised_height, const Vector3 &previous_velocity, float yaw_rate)
+{
+    const auto &collision = Collision.get();
+    const auto &settings = *collision.Level().Vehicles()[index].Suspension;
+    const auto &springs = collision.Vehicle_Springs(index);
+    const auto floor = ground.Get_Translation();
+    auto position = floor;
+    position.Z = std::max(floor.Z, actor.State.Transform.Get_Translation().Z);
+    auto pose = ground;
+    pose.Set_Translation(position);
+
+    const float yaw = pose.Get_Z_Rotation();
+    const auto forward = pose.Get_X_Vector();
+    const Vector3 left(-std::sin(yaw), std::cos(yaw), 0);
+    const auto angular_velocity = actor.TiltRates.X * forward + actor.TiltRates.Y * left + Vector3(0, 0, yaw_rate);
+    auto velocity = (position - actor.State.Transform.Get_Translation()) / TickSeconds;
+    velocity.Z = previous_velocity.Z;
+
+    float vertical_acceleration = -Gravity * settings.GravityScale;
+    Vector3 torque(0, 0, 0); // Torque divided by mass.
+    const float limit = MaxSuspensionAcceleration / static_cast<float>(springs.size());
+    for (const auto &spring : springs) {
+        const auto world_spring = pose * spring;
+        const auto anchor = world_spring.Get_Translation();
+        const auto axis = world_spring.Get_Z_Vector();
+        // Include contacts at full compression, where the model pivot can lie on the surface.
+        const auto contact = collision.Cast_Ray(anchor + ContactClearance * axis, anchor - settings.Travel * axis, VehicleMask);
+        if (!contact || contact->StartsInside || contact->Normal.Z < WalkableNormalZ) {
+            continue;
+        }
+        const float extension = std::max(0.0f, Vector3::Dot_Product(anchor - contact->Point, axis));
+        const auto point_velocity = velocity + Vector3::Cross_Product(angular_velocity, contact->Point - position);
+        const double force = static_cast<double>(settings.Spring) * (settings.Travel - extension) -
+            static_cast<double>(settings.Damping) * Vector3::Dot_Product(point_velocity, axis);
+        const auto acceleration = static_cast<float>(std::clamp(force / settings.Mass,
+            -static_cast<double>(limit), static_cast<double>(limit))) * contact->Normal;
+        auto lever = spring.Get_Translation();
+        lever.Z = -settings.MomentArm;
+        Matrix3D::Rotate_Vector(pose, lever, &lever);
+        torque += Vector3::Cross_Product(lever, acceleration);
+        vertical_acceleration += acceleration.Z;
+    }
+
+    // The existing hull sweep provides hard limits below and above the chassis.
+    position.Z = std::clamp(position.Z + TickSeconds * (velocity.Z + TickSeconds * vertical_acceleration),
+        floor.Z, std::max(floor.Z, raised_height));
+    pose.Set_Translation(position);
+    // RigidBodyClass uses the box dimensions to approximate rotational inertia.
+    const auto extent = collision.Vehicle_Hull(index).Extent;
+    const float roll_inertia = std::max(0.01f, (extent.Y * extent.Y + extent.Z * extent.Z) / 3);
+    const float pitch_inertia = std::max(0.01f, (extent.X * extent.X + extent.Z * extent.Z) / 3);
+    actor.TiltRates += TickSeconds * Vector2(Vector3::Dot_Product(torque, forward) / roll_inertia,
+        Vector3::Dot_Product(torque, left) / pitch_inertia);
+    const auto tilt = Vehicle_Tilt(pose);
+    Vector2 next_tilt;
+    for (int axis = 0; axis < 2; ++axis) {
+        const float step = TickSeconds * std::clamp(actor.TiltRates[axis], -MaxGroundTiltRate, MaxGroundTiltRate);
+        next_tilt[axis] = std::clamp(tilt[axis] + step, std::min(-MaxGroundTilt, tilt[axis]),
+            std::max(MaxGroundTilt, tilt[axis]));
+    }
+    if (next_tilt != tilt) {
+        const auto tilted = Tilted_Vehicle_Pose(position, yaw, next_tilt);
+        if (!Sweep_Solid(Vehicle_Box(index, tilted), Still, VehicleMask, index).StartBad) {
+            actor.TiltRates = (next_tilt - tilt) / TickSeconds;
+            return tilted;
+        }
+    }
+    actor.TiltRates.Set(0, 0);
+    return pose;
+}
+
 void HeadlessSimulation::Tick_Vehicle(std::size_t index, VehicleActor &actor)
 {
     auto &vehicle = actor.State;
@@ -433,20 +519,26 @@ void HeadlessSimulation::Tick_Vehicle(std::size_t index, VehicleActor &actor)
         Tick_Aircraft(index, actor);
         return;
     }
+    const auto previous_velocity = vehicle.Velocity;
+    const bool suspended = !collision.Vehicle_Springs(index).empty();
     vehicle.Velocity.Set(0, 0, 0);
     vehicle.AngularVelocity.Set(0, 0, 0);
-    if (vehicle.Driver() == 0 || (vehicle.Input.X == 0 && vehicle.Steering == 0 && actor.Speed == 0)) {
+    if (vehicle.Driver() == 0 || (!suspended && vehicle.Input.X == 0 && vehicle.Steering == 0 && actor.Speed == 0)) {
         return;
     }
 
     const bool tracked = definition.Tracked;
+    const float drop = suspended ? VehicleGroundDrop + definition.Suspension->Travel : VehicleGroundDrop;
     if (!actor.Settled) {
-        auto ground = Find_Vehicle_Ground(index, vehicle.Transform, VehicleGroundDrop);
+        auto ground = Find_Vehicle_Ground(index, vehicle.Transform, drop);
         if (!ground) {
             // Saved poses can put the chassis partly through the ground at startup.
             auto raised = vehicle.Transform;
             raised.Set_Translation(vehicle.Transform.Get_Translation() + Vector3(0, 0, InitialVehicleLift));
-            ground = Find_Vehicle_Ground(index, raised, InitialVehicleLift + VehicleGroundDrop);
+            ground = Find_Vehicle_Ground(index, raised, InitialVehicleLift + drop);
+        } else if (suspended && vehicle.Transform.Get_Translation().Z >= ground->Get_Translation().Z) {
+            // Start the spring response at the authored ride height when the hull already clears the terrain.
+            ground = vehicle.Transform;
         }
         if (!ground || Sweep_Actors(Vehicle_Box(index, *ground), Still, index).StartBad) {
             return;
@@ -497,20 +589,27 @@ void HeadlessSimulation::Tick_Vehicle(std::size_t index, VehicleActor &actor)
         }
     }
     pose.Set_Translation(pose.Get_Translation() + travel);
-    const auto ground = Find_Vehicle_Ground(index, pose, lift_height + VehicleGroundDrop);
+    const auto ground = Find_Vehicle_Ground(index, pose, lift_height + drop);
     if (!ground) {
         actor.Speed = 0;
+        actor.TiltRates.Set(0, 0);
         return;
     }
-    const auto motion = ground->Get_Translation() - origin;
+    const float yaw_rate = turn / TickSeconds;
+    const auto next_pose = suspended ?
+        Step_Ground_Suspension(index, actor, *ground, raised_origin.Z, previous_velocity, yaw_rate) : *ground;
+    const auto motion = next_pose.Get_Translation() - origin;
     const auto contact = Sweep_Actors(chassis, motion, index);
     if (contact.StartBad || contact.Fraction < 1.0f) {
         actor.Speed = 0;
+        actor.TiltRates.Set(0, 0);
         return;
     }
-    vehicle.Transform = *ground;
+    vehicle.Transform = next_pose;
     vehicle.Velocity = motion / TickSeconds;
-    vehicle.AngularVelocity.Z = turn / TickSeconds;
+    const float yaw = next_pose.Get_Z_Rotation();
+    vehicle.AngularVelocity = actor.TiltRates.X * next_pose.Get_X_Vector() +
+        actor.TiltRates.Y * Vector3(-std::sin(yaw), std::cos(yaw), 0) + Vector3(0, 0, yaw_rate);
 }
 
 void HeadlessSimulation::Advance(Clock::duration elapsed)

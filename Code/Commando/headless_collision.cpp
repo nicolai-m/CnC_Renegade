@@ -599,6 +599,23 @@ struct HeadlessCollision::Loader {
         return fallback;
     }
 
+    std::vector<Matrix3D> Find_Vehicle_Springs(const std::string &name)
+    {
+        std::vector<Matrix3D> springs;
+        const auto model = Models.find(name);
+        const auto *bones = model == Models.end() ? nullptr : Find_Hierarchy(model->second.Hierarchy);
+        if (bones) {
+            for (std::size_t i = 1; i < bones->Pivots.size(); ++i) {
+                const auto &pivot = bones->Pivots[i];
+                // WheelP is the spring origin and an F flag after the wheel number means a visual wheel.
+                if (pivot.compare(0, 6, "wheelp") == 0 && pivot.find('f', 8) == std::string::npos) {
+                    springs.push_back(bones->Pose[i]);
+                }
+            }
+        }
+        return springs;
+    }
+
     VehicleWeaponMount Find_Weapon_Mount(const std::string &name, int seats)
     {
         VehicleWeaponMount mount;
@@ -756,10 +773,13 @@ HeadlessCollision HeadlessCollision::Load(HeadlessLevel level, const FindAsset &
     const auto &vehicles = collision.Scene.Vehicles();
     collision.VehicleHulls.reserve(vehicles.size());
     collision.VehicleWeaponMounts.reserve(vehicles.size());
+    collision.VehicleSprings.reserve(vehicles.size());
     for (const auto &vehicle : vehicles) {
         const auto name = Fold_Name(vehicle.Model);
         collision.VehicleHulls.push_back(loader.Find_Vehicle_Hull(name, !vehicle.UsesVehiclePhysics));
         collision.VehicleWeaponMounts.push_back(loader.Find_Weapon_Mount(name, vehicle.Seats));
+        collision.VehicleSprings.push_back(vehicle.Suspension ? loader.Find_Vehicle_Springs(name) :
+            std::vector<Matrix3D>{});
     }
     return collision;
 }

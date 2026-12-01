@@ -71,6 +71,16 @@ public:
         Axis Roll{0.3490659f};
     };
 
+    struct GroundSuspension {
+        float Mass = 1;
+        float GravityScale = 1;
+        float Spring = 3;
+        float Damping = 0.75f;
+        float Travel = 1;
+        float MomentArm = 0;
+        bool Fake = false;
+    };
+
     struct StationaryDefense {
         float MinimumRange = 0;
         float MaximumRange = 300;
@@ -110,6 +120,7 @@ public:
         std::optional<std::size_t> ParentBuilding;
         BuildingWeapon Role = BuildingWeapon::GuardGun;
         AircraftAttitude Attitude;
+        std::optional<GroundSuspension> Suspension;
     };
 
     struct StaticObject {

@@ -51,6 +51,8 @@ constexpr uint32 ScriptHeader = 131001135;
 constexpr uint32 VehicleDefinitionVariables = 930991657;
 constexpr uint32 VehicleObjectVariables = 923991633;
 constexpr uint32 VtolDefinitionVariables = 408000937;
+constexpr uint32 VehiclePhysicsVariables = 405001520;
+constexpr uint32 MoveablePhysicsVariables = 0x04486001;
 constexpr uint32 TransitionVariables = 0x11051106;
 
 // PhysicsSceneClass and AABTreeCullSystemClass chunk IDs.
@@ -137,18 +139,25 @@ struct VehicleDefinition {
 using DefenseScript = std::variant<HeadlessLevel::StationaryDefense, HeadlessLevel::BuildingDefense>;
 constexpr uint32 DefenseDefinitionVariables = 7311607;
 
+struct VehiclePhysicsDefinition {
+    HeadlessLevel::AircraftAttitude Attitude;
+    HeadlessLevel::GroundSuspension Suspension;
+};
+
 struct MapDefinitions {
     std::map<int, SpawnDefinition> Spawners;
     std::map<int, BuildingDefinition> Buildings;
     std::map<int, bool> AggregateMCT;
     std::map<int, VehicleDefinition> Vehicles;
-    std::map<int, HeadlessLevel::AircraftAttitude> Aircraft;
+    std::map<int, VehiclePhysicsDefinition> Physics;
 };
 
-void Read_Aircraft_Attitude(LevelReader &reader, int &definition_id, HeadlessLevel::AircraftAttitude &attitude,
+void Read_Vehicle_Physics_Definition(LevelReader &reader, int &definition_id, VehiclePhysicsDefinition &physics,
     int depth = 0)
 {
-    reader.Require(depth < 24, "Aircraft definition chunks are nested too deeply");
+    reader.Require(depth < 24, "Vehicle physics definition chunks are nested too deeply");
+    auto &attitude = physics.Attitude;
+    auto &suspension = physics.Suspension;
     reader.Each_Chunk([&](uint32 part) {
         if (part == DefinitionVariables) {
             reader.Each_Micro([&](uint32 field) {
@@ -167,8 +176,26 @@ void Read_Aircraft_Attitude(LevelReader &reader, int &definition_id, HeadlessLev
                 case 7: attitude.Roll.Damping = reader.Value<float>(); break;
                 }
             });
+        } else if (part == VehiclePhysicsVariables) {
+            reader.Each_Micro([&](uint32 field) {
+                switch (field) {
+                case 0: suspension.Spring = reader.Value<float>(); break;
+                case 1: suspension.Damping = reader.Value<float>(); break;
+                case 2: suspension.Travel = reader.Value<float>(); break;
+                case 4: suspension.MomentArm = reader.Value<float>(); break;
+                case 7: suspension.Fake = reader.Value<uint8>() != 0; break;
+                }
+            });
+        } else if (part == MoveablePhysicsVariables) {
+            reader.Each_Micro([&](uint32 field) {
+                if (field == 0) {
+                    suspension.Mass = reader.Value<float>();
+                } else if (field == 1) {
+                    suspension.GravityScale = reader.Value<float>();
+                }
+            });
         } else if (reader.Has_Children()) {
-            Read_Aircraft_Attitude(reader, definition_id, attitude, depth + 1);
+            Read_Vehicle_Physics_Definition(reader, definition_id, physics, depth + 1);
         }
     });
 }
@@ -288,12 +315,14 @@ void Load_Map_Definitions(const GameDataFile &data, MapDefinitions &definitions)
                     definitions.Vehicles[definition_id] = std::move(vehicle);
                     return;
                 }
-                if (id == PHYSICS_CHUNKID_VTOLVEHICLEDEF) {
+                if (id == PHYSICS_CHUNKID_VTOLVEHICLEDEF || id == PHYSICS_CHUNKID_WHEELEDVEHICLEDEF ||
+                    id == PHYSICS_CHUNKID_TRACKEDVEHICLEDEF || id == PHYSICS_CHUNKID_MOTORVEHICLEDEF ||
+                    id == PHYSICS_CHUNKID_MOTORCYCLEDEF || id == PHYSICS_CHUNKID_VEHICLEPHYSDEF) {
                     int definition_id = 0;
-                    HeadlessLevel::AircraftAttitude attitude;
-                    reader.In_Chunk(FactoryData, [&] { Read_Aircraft_Attitude(reader, definition_id, attitude); });
-                    reader.Require(definition_id > 0, "Aircraft physics definition is missing its ID");
-                    definitions.Aircraft[definition_id] = attitude;
+                    VehiclePhysicsDefinition physics;
+                    reader.In_Chunk(FactoryData, [&] { Read_Vehicle_Physics_Definition(reader, definition_id, physics); });
+                    reader.Require(definition_id > 0, "Vehicle physics definition is missing its ID");
+                    definitions.Physics[definition_id] = physics;
                     return;
                 }
                 const bool aggregate = id == PHYSICS_CHUNKID_BUILDINGAGGREGATEDEF;
@@ -827,9 +856,10 @@ void HeadlessLevel::Load_Dynamic(const GameDataFile &data, const GameDataFile &d
             vehicle.UsesVehiclePhysics = definition->second.Kind != VehicleDefinition::Turret;
             vehicle.Tracked = definition->second.Kind == VehicleDefinition::Tank;
             vehicle.Aircraft = definition->second.Kind == VehicleDefinition::Flying;
+            const auto physics_definition = map.Physics.find(part->second.DefinitionId);
             if (vehicle.Aircraft) {
-                if (const auto attitude = map.Aircraft.find(part->second.DefinitionId); attitude != map.Aircraft.end()) {
-                    vehicle.Attitude = attitude->second;
+                if (physics_definition != map.Physics.end()) {
+                    vehicle.Attitude = physics_definition->second.Attitude;
                 }
                 const auto valid_attitude_axis = [](const AircraftAttitude::Axis &axis) {
                     return std::abs(axis.Limit) < WWMATH_PI / 2 && std::isfinite(axis.Gain) && axis.Gain >= 0 &&
@@ -837,6 +867,16 @@ void HeadlessLevel::Load_Dynamic(const GameDataFile &data, const GameDataFile &d
                 };
                 reader.Require(valid_attitude_axis(vehicle.Attitude.Pitch) && valid_attitude_axis(vehicle.Attitude.Roll),
                     "Invalid aircraft pitch or roll controller");
+            } else if (vehicle.UsesVehiclePhysics && physics_definition != map.Physics.end()) {
+                const auto &suspension = physics_definition->second.Suspension;
+                const auto nonnegative = [](float value) { return std::isfinite(value) && value >= 0; };
+                reader.Require(std::isfinite(suspension.Mass) && suspension.Mass > 0 &&
+                    nonnegative(suspension.Spring) && nonnegative(suspension.Damping) &&
+                    nonnegative(suspension.Travel) && nonnegative(suspension.GravityScale) &&
+                    std::isfinite(suspension.MomentArm), "Invalid ground vehicle suspension");
+                if (!suspension.Fake && suspension.Spring > 0 && suspension.Travel > 0) {
+                    vehicle.Suspension = suspension;
+                }
             }
             if (vehicle.UsesVehiclePhysics) {
                 vehicle.Entrances = definition->second.Entrances;

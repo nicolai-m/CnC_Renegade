@@ -185,7 +185,12 @@ acceleration, reverse and steering from the original controls at 50 Hz.
 Vehicles follow the ground and stop at static obstacles, other vehicles, and
 standing soldiers. Infantry can walk around vehicle hulls. The server uses the
 collision boxes from the W3D vehicle models and the infantry collision box
-for those contacts. The server brakes when driving input expires and
+for those contacts. On occupied ground vehicles, the original W3D wheel and
+track pivots probe the surface along their spring axes. The saved physics
+preset supplies the spring travel, stiffness, damping, mass and gravity scale.
+Suspension moves and tilts the chassis within its collision limits. Vehicles
+without suspension data or spring pivots use the hull to follow the ground.
+The server brakes when driving input expires and
 uses the vehicle's current position and heading to find a clear exit. It
 replicates the current pose and all seats to clients, including late joins,
 and clears each occupant's seat on exit or disconnect. The vehicle becomes
@@ -263,8 +268,8 @@ the hull first and then the shield, even when `CanRepairBuildings=no`. At
 zero hull health the server ejects the occupants near the wreck, sends the
 original explosion, and removes the vehicle and its collision box.
 
-Driving and flight use simplified translational motion models. Suspension,
-impact damage and pushing still need to be ported.
+Driving and flight use simplified propulsion and movement. Impact damage
+and pushing still need to be ported.
 
 `TimeLimitMinutes` starts counting down when the server starts the loaded map.
 Clients receive the remaining round time when joining and after loading the

@@ -88,6 +88,8 @@ private:
         std::optional<std::size_t> driver_vehicle = std::nullopt) const;
     std::optional<Matrix3D> Find_Vehicle_Ground(std::size_t index, Matrix3D pose, float drop) const;
     void Tick_Aircraft(std::size_t index, VehicleActor &actor);
+    Matrix3D Step_Ground_Suspension(std::size_t index, VehicleActor &actor, const Matrix3D &ground,
+        float raised_height, const Vector3 &previous_velocity, float yaw_rate);
     void Tick_Vehicle(std::size_t index, VehicleActor &actor);
     bool Exit_Blocked_By_Infantry(const AABoxClass &bounds) const;
     std::optional<Vector3> Find_Stand_Position(const Vector3 &position, float drop) const;

@@ -126,7 +126,8 @@ std::string Static_Data(uint32 last_link = 2, float world_extent = 20, bool with
         Chunk(CHUNKID_WWPHYS_BEGIN + 1, Chunk(0x06090609, Chunk(0x770100, objects)));
 }
 
-std::string Collision_Data(uint32 last_vertex = 2, bool with_vehicle = false, bool with_turret = false)
+std::string Collision_Data(uint32 last_vertex = 2, bool with_vehicle = false, bool with_turret = false,
+    bool with_suspension = false)
 {
     W3dMeshHeader3Struct mesh{};
     mesh.Attributes = W3D_MESH_FLAG_COLLISION_TYPE_PHYSICAL | W3D_MESH_FLAG_COLLISION_TYPE_PROJECTILE;
@@ -187,13 +188,13 @@ std::string Collision_Data(uint32 last_vertex = 2, bool with_vehicle = false, bo
         car.LodCount = 1;
         std::strcpy(car.Name, "TEST_CAR");
         std::string weapon_hierarchy;
-        if (with_turret) {
+        if (with_turret || with_suspension) {
             std::strcpy(car.HierarchyName, "fixture_weapon");
             W3dHierarchyStruct joints{};
             joints.Version = W3D_MAKE_VERSION(4, 1);
-            joints.NumPivots = 5;
+            joints.NumPivots = with_suspension ? 10 : 5;
             std::strcpy(joints.Name, car.HierarchyName);
-            W3dPivotStruct weapon[5]{};
+            std::vector<W3dPivotStruct> weapon(joints.NumPivots);
             const auto pivot = [&](std::size_t index, const char *name, uint32 parent, W3dVectorStruct translation) {
                 std::strcpy(weapon[index].Name, name);
                 weapon[index].ParentIdx = parent;
@@ -205,12 +206,35 @@ std::string Collision_Data(uint32 last_vertex = 2, bool with_vehicle = false, bo
             pivot(2, "barrel", 1, {0.4f, 0.2f, 0});
             pivot(3, "muzzlea0", 2, {0.4f, -0.2f, 0});
             pivot(4, "muzzleb0", 0, {0.7f, -0.8f, 0.6f});
+            if (with_suspension) {
+                pivot(5, "WheelP01ES", 0, {0.42f, 0.24f, -0.22f});
+                pivot(6, "WheelP02E", 0, {-0.42f, 0.24f, -0.22f});
+                pivot(7, "WheelP03ES", 0, {0.42f, -0.24f, -0.22f});
+                pivot(8, "WheelP04E", 0, {-0.42f, -0.24f, -0.22f});
+                pivot(9, "WheelP05F", 0, {0, 0, -0.9f});
+            }
+            std::string pivot_records;
+            for (const auto &entry : weapon) {
+                pivot_records += Bytes(entry);
+            }
             weapon_hierarchy = Chunk(W3D_CHUNK_HIERARCHY, Chunk(W3D_CHUNK_HIERARCHY_HEADER, Bytes(joints), false) +
-                Chunk(W3D_CHUNK_PIVOTS, Bytes(weapon), false));
+                Chunk(W3D_CHUNK_PIVOTS, pivot_records, false));
         }
-        vehicle_geometry = box("testmesh.road", W3D_BOX_ATTRIBUTE_ALIGNED | W3D_MESH_FLAG_COLLISION_TYPE_PHYSICAL,
-            {0, 0, -0.5f}, {3.5f, 4.0f, 0.5f}) +
-            box("testmesh.vehicle_wall", W3D_BOX_ATTRIBUTE_ALIGNED | W3D_MESH_FLAG_COLLISION_TYPE_VEHICLE,
+        if (with_suspension) {
+            auto road = mesh;
+            std::strcpy(road.MeshName, "road");
+            road.NumVertices = 4;
+            road.NumTris = 2;
+            const W3dVectorStruct incline[]{{-2.5f, -1, -0.36f}, {2.5f, -1, 0.54f}, {2.5f, 4, 1.19f}, {-2.5f, 4, 0.29f}};
+            const W3dTriStruct triangles[]{{{0, 1, 2}, SURFACE_TYPE_DIRT, {-0.176f, -0.127f, 0.976f}, 0},
+                {{0, 2, 3}, SURFACE_TYPE_DIRT, {-0.176f, -0.127f, 0.976f}, 0}};
+            vehicle_geometry = Chunk(W3D_CHUNK_MESH, Chunk(W3D_CHUNK_MESH_HEADER3, Bytes(road), false) +
+                Chunk(W3D_CHUNK_VERTICES, Bytes(incline), false) + Chunk(W3D_CHUNK_TRIANGLES, Bytes(triangles), false));
+        } else {
+            vehicle_geometry = box("testmesh.road", W3D_BOX_ATTRIBUTE_ALIGNED | W3D_MESH_FLAG_COLLISION_TYPE_PHYSICAL,
+                {0, 0, -0.5f}, {3.5f, 4.0f, 0.5f});
+        }
+        vehicle_geometry += box("testmesh.vehicle_wall", W3D_BOX_ATTRIBUTE_ALIGNED | W3D_MESH_FLAG_COLLISION_TYPE_VEHICLE,
                 {1.7f, 2, 0.9f}, {0.1f, 1.2f, 0.9f}) +
             box("TEST_CAR.WORLDBOX", W3D_BOX_ATTRIBUTE_ORIENTED, {0, 0, 0.2f}, {0.55f, 0.28f, 0.45f}) +
             weapon_hierarchy + Chunk(W3D_CHUNK_HLOD, Chunk(W3D_CHUNK_HLOD_HEADER, Bytes(car), false) +
@@ -247,7 +271,7 @@ std::string Collision_Data(uint32 last_vertex = 2, bool with_vehicle = false, bo
             parts(W3D_CHUNK_HLOD_AGGREGATE_ARRAY, with_vehicle ? 6 : 4, aggregates)) + vehicle_geometry;
 }
 
-enum class VehicleFixture { None, Ground, Traffic, Flight, Defense, BuildingDefense };
+enum class VehicleFixture { None, Ground, Traffic, Flight, Defense, BuildingDefense, Suspension };
 
 std::string Dynamic_Data(float spawn_y = 2, bool with_buildings = false, float gdi_spawn_x = 6,
     VehicleFixture vehicle_fixture = VehicleFixture::None, bool weapon_angles = false)
@@ -257,7 +281,8 @@ std::string Dynamic_Data(float spawn_y = 2, bool with_buildings = false, float g
         return Chunk(1014991133, Chunk(1014991054,
             Micro(1, id) + Micro(2, transform) + Micro(3, definition) + Micro(6, uint8{1}), false));
     };
-    const bool solitary_vehicle = vehicle_fixture == VehicleFixture::Ground || vehicle_fixture == VehicleFixture::Flight;
+    const bool solitary_vehicle = vehicle_fixture == VehicleFixture::Ground || vehicle_fixture == VehicleFixture::Flight ||
+        vehicle_fixture == VehicleFixture::Suspension;
     const bool building_defense = vehicle_fixture == VehicleFixture::BuildingDefense;
     const auto spawners = Chunk(916991657, spawner(10, 100, -6, building_defense ? 2 : (solitary_vehicle ? 1.15f : spawn_y)) +
         spawner(20, 200, gdi_spawn_x, spawn_y));
@@ -294,8 +319,9 @@ std::string Dynamic_Data(float spawn_y = 2, bool with_buildings = false, float g
                 Micro(6, 50.0f) + Micro(7, 50.0f) + Micro(8, sint32{23}) +
                 Micro(13, 0.5f) + Micro(14, 15.0f), false) + saved_weapon));
         const std::array<float, 12> transform{1, 0, 0, x, 0, 1, 0, 2, 0, 0, 1, preset == 311 ? 0.33f : 0.25f};
+        const sint32 physics_preset = preset == 311 ? 503 : (vehicle_fixture == VehicleFixture::Suspension ? 504 : 0);
         const auto physical = Chunk(0x00100100, Bytes(pointer + uint32{0x28}), false) + Chunk(0x00100101,
-            Chunk(0x00660055, Micro(2, pointer) + Micro(6, sint32{preset == 311 ? 503 : 0}), false) + Chunk(0x00660056,
+            Chunk(0x00660055, Micro(2, pointer) + Micro(6, physics_preset), false) + Chunk(0x00660056,
                 Chunk(0x10000, Chunk(0x00555040, Micro(1, "TEST_CAR") + Micro(2, transform), false))));
         physics += Chunk(0x890101, Chunk(preset == 311 ? 0x2010f : 0x2010a, physical));
     };
@@ -496,6 +522,10 @@ std::string Definitions(bool with_repair_weapon = false, VehicleArmament vehicle
         Chunk(408000936, Chunk(0x100, Micro(1, sint32{503}), false)) +
         Chunk(408000937, Micro(2, 0.20f) + Micro(3, 0.31f) + Micro(4, 42.0f) +
             Micro(5, 12.0f) + Micro(6, 40.0f) + Micro(7, 11.0f), false)));
+    const auto suspension_physics = Chunk(CHUNKID_WWPHYS_BEGIN + 0x509, Chunk(0x00100101,
+        Chunk(0x100, Micro(1, sint32{504}), false) +
+        Chunk(0x04486001, Micro(0, 200.0f) + Micro(1, 1.2f), false) +
+        Chunk(405001520, Micro(0, 3000.0f) + Micro(1, 350.0f) + Micro(2, 0.50f) + Micro(4, 0.07f), false)));
     const auto charge_ammo = Chunk(CHUNKID_AMMO_DEF, Chunk(0x00100101,
         Chunk(1206091430, Chunk(0x100, Micro(1, sint32{642}), false)) +
         Chunk(1206091429, Micro(2, "test\\charge.w3d") + Micro(24, sint32{643}) + Micro(31, sint32{1}) +
@@ -566,7 +596,8 @@ std::string Definitions(bool with_repair_weapon = false, VehicleArmament vehicle
                 Micro(31, sint32{volleys ? 2 : 1}) + Micro(48, volleys ? 10.0f : 2.0f), false)));
     };
     return Chunk(CHUNKID_SAVELOAD_DEFMGR, Chunk(0x101,
-        definition(100, PLAYERTYPE_NOD) + definition(200, PLAYERTYPE_GDI) + vehicle(310, 0) + vehicle(311, 3) + aircraft_physics +
+        definition(100, PLAYERTYPE_NOD) + definition(200, PLAYERTYPE_GDI) + vehicle(310, 0) + vehicle(311, 3) +
+        aircraft_physics + suspension_physics +
         (vehicle_armament == VehicleArmament::Standard ? vehicle(312, 4) : "") +
         (vehicle_armament == VehicleArmament::Obelisk ? vehicle(82080086, 4) : "") +
         building(300, "plant") + building(301, "base") + terminal +
@@ -2075,6 +2106,48 @@ void Check_Vehicle_Contacts(const HeadlessCollision &collision)
     Check(at_aircraft.X > -7.82f && at_aircraft.X < -7.63f && std::abs(first.Velocity.X) < 0.01f &&
         aircraft.Transform.Get_Translation() == definitions[2].Transform.Get_Translation(),
         "The parked aircraft did not block the ground vehicle without moving");
+}
+
+void Check_Ground_Suspension(const HeadlessCollision &collision)
+{
+    const auto &definition = collision.Level().Vehicles().front();
+    Check(definition.Suspension && definition.Suspension->Mass == 200 && definition.Suspension->GravityScale == 1.2f &&
+        definition.Suspension->Spring == 3000 && definition.Suspension->Damping == 350 &&
+        definition.Suspension->Travel == 0.50f && definition.Suspension->MomentArm == 0.07f,
+        "Ground vehicle did not load the saved suspension physics definition");
+    const auto &springs = collision.Vehicle_Springs(0);
+    Check(springs.size() == 4 && springs.front().Get_Translation() == Vector3(0.42f, 0.24f, -0.22f),
+        "Ground suspension lost its W3D spring pivots or loaded a fake wheel");
+
+    HeadlessSimulation simulation(collision);
+    Check(simulation.Spawn_Soldier(1, PLAYERTYPE_NOD), "Could not spawn the suspension test driver");
+    simulation.Set_Vehicle_Seat(0, 0, 1, definition.Transform.Get_Translation());
+    const auto &vehicle = simulation.Vehicle_State(0);
+    const auto advance = [&](int ticks) {
+        for (int tick = 0; tick < ticks; ++tick) {
+            simulation.Advance(HeadlessSimulation::TickInterval);
+        }
+    };
+    advance(9);
+    Check(vehicle.Velocity.Z > 0.1f && vehicle.AngularVelocity.Length2() > 0.01f,
+        "The wheel contacts did not lift or rotate the chassis");
+    advance(120);
+    const auto settled = vehicle.Transform.Get_Translation();
+    const auto nose = vehicle.Transform.Get_X_Vector();
+    const auto left = vehicle.Transform.Get_Y_Vector();
+    Check(settled.Z > 0.75f && settled.Z < 0.95f && nose.Z > 0.13f && nose.Z < 0.23f &&
+        left.Z > 0.08f && left.Z < 0.18f, "The suspension failed to align the chassis with the incline");
+    Check(std::abs(vehicle.Velocity.Z) < 0.005f && vehicle.AngularVelocity.Length2() < 0.0001f,
+        "Damping did not settle the chassis");
+
+    simulation.Set_Vehicle_Input(0, Vector3(0.35f, 0, 0));
+    advance(33);
+    const auto uphill = vehicle.Transform.Get_Translation();
+    Check(uphill.X > settled.X + 1 && uphill.Z > settled.Z + 0.15f,
+        "The suspended chassis failed to follow the uphill road");
+    const auto &hull = simulation.Vehicle_Bounds(0);
+    Check(!collision.Sweep_Box(hull, Vector3(0, 0, 0), COLLISION_TYPE_VEHICLE | COLLISION_TYPE_PHYSICAL),
+        "The rotated suspension hull penetrated the incline");
 }
 
 bool Has_Combat_Counts(const Join_Client_State &client, int killer, int victim, int killer_team, int victim_team)
@@ -3814,6 +3887,14 @@ int main(int argc, char **argv)
         const auto flight_collision = HeadlessCollision::Load(std::move(flight_level),
             [&](const std::string &name) { return vehicles_archive.Find(name); }, vehicles_archive.Find("vehicles.dep"));
         Check_Vehicle_Transport(flight_collision, charge_join_data);
+        Write_Archive(data / "suspension.mix", {{"SUSPENSION.LDD", Dynamic_Data(2, false, 6, VehicleFixture::Suspension)},
+            {"COLLIDERS.W3D", Collision_Data(2, true, false, true)}});
+        const MixArchive suspension_archive(data / "suspension.mix");
+        auto suspension_level = HeadlessLevel::Load(vehicles_archive.Find("vehicles.lsd").value(),
+            suspension_archive.Find("suspension.ldd").value(), core.Find("objects.ddb").value(), std::nullopt);
+        const auto suspension_collision = HeadlessCollision::Load(std::move(suspension_level),
+            [&](const std::string &name) { return suspension_archive.Find(name); }, vehicles_archive.Find("vehicles.dep"));
+        Check_Ground_Suspension(suspension_collision);
         Check_Building_Combat(buildings_collision, true, &charge_join_data);
         const auto remote_join_data = Load_Headless_Join_Data(838, charge_armor, core.Find("strings.tdb").value(),
             core.Find("objects.ddb").value(), std::nullopt, [](const std::string &) { return std::nullopt; },

@@ -68,6 +68,7 @@ public:
     std::size_t Incomplete_Object_Count() const { return IncompleteObjects; }
     const OBBoxClass &Vehicle_Hull(std::size_t index) const { return VehicleHulls[index]; }
     const VehicleWeaponMount &Vehicle_Weapon_Mount(std::size_t index) const { return VehicleWeaponMounts[index]; }
+    const std::vector<Matrix3D> &Vehicle_Springs(std::size_t index) const { return VehicleSprings[index]; }
 
     // Cast against static W3D geometry, using a mask from coltype.h.
     std::optional<RayHit> Cast_Ray(const Vector3 &start, const Vector3 &end, unsigned mask,
@@ -98,6 +99,7 @@ private:
     std::vector<std::optional<std::size_t>> BuildingOwners;
     std::vector<OBBoxClass> VehicleHulls;
     std::vector<VehicleWeaponMount> VehicleWeaponMounts;
+    std::vector<std::vector<Matrix3D>> VehicleSprings;
     std::size_t ColliderCount = 0;
     std::size_t IncompleteObjects = 0;
 };
