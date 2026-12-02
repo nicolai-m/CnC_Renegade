@@ -83,5 +83,6 @@ if(BUILD_TESTING)
 
     add_executable(renegade_fds_test Code/Tests/Linux/fds_bootstrap_test.cpp)
     target_link_libraries(renegade_fds_test PRIVATE renegade_level)
+    target_include_directories(renegade_fds_test PRIVATE Code/wwphys)
     add_test(NAME renegade_fds_bootstrap COMMAND renegade_fds_test $<TARGET_FILE:renegade_fds>)
 endif()

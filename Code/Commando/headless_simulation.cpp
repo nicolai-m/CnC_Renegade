@@ -10,6 +10,7 @@
 #include "coltype.h"
 #include "headless_collision.h"
 #include "playertype.h"
+#include "quat.h"
 
 namespace {
 
@@ -47,6 +48,7 @@ constexpr float FlightVerticalAcceleration = 13.0f;
 constexpr float FlightTurnRate = 1.8f;
 constexpr float VtolVerticalDamping = 1.5f;
 constexpr float VtolLateralDamping = 1.0f;
+constexpr float RigidBodyAngularDamping = 0.05f; // PhysicsConstants::AngularDamping.
 constexpr float AircraftLandingProbe = 0.22f;
 constexpr float MaxSuspensionAcceleration = 50.0f; // WheelClass::Compute_Suspension_Force.
 constexpr float MaxGroundTilt = 0.65f;
@@ -187,6 +189,59 @@ Matrix3D Tilted_Vehicle_Pose(const Vector3 &position, float yaw, const Vector2 &
     pose.Rotate_X(tilt.X);
     pose.Set_Translation(position);
     return pose;
+}
+
+struct AircraftRotation {
+    Matrix3D Midpoint;
+    Matrix3D Pose;
+    Vector3 AngularVelocity;
+};
+
+AircraftRotation Step_Aircraft_Rotation(const HeadlessLevel::Vehicle &definition, const OBBoxClass &hull,
+    const HeadlessSimulation::Vehicle &state)
+{
+    const auto &flight = *definition.Flight;
+    const auto &attitude = definition.Attitude;
+    const auto &pose = state.Transform;
+    Vector3 extent;
+    hull.Compute_Axis_Aligned_Extent(&extent);
+    // RigidBodyClass::Compute_Inertia models the offset WorldBox as a box centered on the origin.
+    const Vector3 size(2 * extent.X + std::abs(hull.Center.X), 2 * extent.Y + std::abs(hull.Center.Y),
+        2 * extent.Z + std::abs(hull.Center.Z));
+    const float mass_factor = flight.Mass / 12;
+    const Vector3 inertia(std::max(0.01f, mass_factor * (size.Y * size.Y + size.Z * size.Z)),
+        std::max(0.01f, mass_factor * (size.X * size.X + size.Z * size.Z)),
+        std::max(0.01f, mass_factor * (size.X * size.X + size.Y * size.Y)));
+    const Vector3 target(-std::clamp(state.Input.Y + state.Steering, -1.0f, 1.0f) * attitude.Roll.Limit,
+        state.Input.X * attitude.Pitch.Limit, state.Steering * flight.MaxYawRate);
+    const auto torque = [&](const Matrix3D &basis, const Vector3 &rate) {
+        const auto local_rate = basis.Inverse_Rotate_Vector(rate);
+        const auto tilt = Vehicle_Tilt(basis);
+        const Vector3 local(inertia.X * (attitude.Roll.Gain * (target.X - tilt.X) - attitude.Roll.Damping * local_rate.X),
+            inertia.Y * (attitude.Pitch.Gain * (target.Y - tilt.Y) - attitude.Pitch.Damping * local_rate.Y),
+            inertia.Z * flight.YawGain * (target.Z - local_rate.Z));
+        return basis.Rotate_Vector(local) - (RigidBodyAngularDamping * rate.Length()) * rate;
+    };
+    const auto rate_from_momentum = [&](const Matrix3D &basis, const Vector3 &momentum) {
+        const auto local = basis.Inverse_Rotate_Vector(momentum);
+        return basis.Rotate_Vector(Vector3(local.X / inertia.X, local.Y / inertia.Y, local.Z / inertia.Z));
+    };
+    const auto derivative = [](const Quaternion &orientation, const Vector3 &rate) {
+        return 0.5f * (Quaternion(rate.X, rate.Y, rate.Z, 0) * orientation);
+    };
+
+    // Integrate orientation and angular momentum together, as in the original rigid body.
+    const auto rate = state.AngularVelocity;
+    const auto local_rate = pose.Inverse_Rotate_Vector(rate);
+    const auto momentum = pose.Rotate_Vector(Vector3(inertia.X * local_rate.X, inertia.Y * local_rate.Y,
+        inertia.Z * local_rate.Z));
+    const auto orientation = Build_Quaternion(pose);
+    const auto midpoint_q = Normalize(orientation + (0.5f * TickSeconds) * derivative(orientation, rate));
+    const auto midpoint = Build_Matrix3D(midpoint_q);
+    const auto midpoint_rate = rate_from_momentum(midpoint, momentum + (0.5f * TickSeconds) * torque(pose, rate));
+    auto next = Build_Matrix3D(Normalize(orientation + TickSeconds * derivative(midpoint_q, midpoint_rate)));
+    next.Set_Translation(pose.Get_Translation());
+    return {midpoint, next, rate_from_momentum(next, momentum + TickSeconds * torque(midpoint, midpoint_rate))};
 }
 
 } // namespace
@@ -489,6 +544,7 @@ void HeadlessSimulation::Tick_Aircraft(std::size_t index, VehicleActor &actor,
     const auto &definition = level.Vehicles()[index];
     const auto &flight = definition.Flight;
     const auto &attitude = definition.Attitude;
+    const bool powered_rotation = flight && piloted;
     const auto &world = level.World_Bounds();
     const auto origin = aircraft.Transform.Get_Translation();
     auto pose = aircraft.Transform;
@@ -497,21 +553,21 @@ void HeadlessSimulation::Tick_Aircraft(std::size_t index, VehicleActor &actor,
         return Allows_Aircraft_Rotation(world, Vehicle_Box(index, pose), hull) &&
             !Sweep_Solid(hull, Still, VehicleMask, index).StartBad;
     };
-    float turn = aircraft.Steering * FlightTurnRate * TickSeconds;
-    if (flight && piloted) {
-        const float target_rate = aircraft.Steering * flight->MaxYawRate;
-        const float previous_rate = actor.YawRate;
-        actor.YawRate += (target_rate - previous_rate) * -std::expm1(-flight->YawGain * TickSeconds);
-        turn = 0.5f * (previous_rate + actor.YawRate) * TickSeconds;
-    }
-    if (turn != 0) {
+    auto midpoint_pose = pose;
+    Vector3 angular_velocity(0, 0, 0);
+    if (powered_rotation) {
+        const auto rotation = Step_Aircraft_Rotation(definition, Collision.get().Vehicle_Hull(index), aircraft);
+        if (can_rotate(rotation.Pose)) {
+            midpoint_pose = rotation.Midpoint;
+            pose = rotation.Pose;
+            angular_velocity = rotation.AngularVelocity;
+        }
+    } else if (aircraft.Steering != 0) {
         auto turned = pose;
-        turned.In_Place_Pre_Rotate_Z(turn);
+        turned.In_Place_Pre_Rotate_Z(aircraft.Steering * FlightTurnRate * TickSeconds);
         if (can_rotate(turned)) {
             pose = turned;
-        } else {
-            turn = 0;
-            actor.YawRate = 0;
+            angular_velocity.Z = aircraft.Steering * FlightTurnRate;
         }
     }
 
@@ -521,27 +577,28 @@ void HeadlessSimulation::Tick_Aircraft(std::size_t index, VehicleActor &actor,
     auto velocity = aircraft.Velocity;
     Vector3 motion;
     if (flight) {
-        const auto nose = pose.Get_X_Vector();
-        const auto side = pose.Get_Y_Vector();
-        Vector3 powered_acceleration(0, 0, 0);
-        if (piloted) {
-            const auto thrust_fraction = [](const Vector3 &axis, float limit) {
-                const float angle = std::atan2(std::abs(axis.Z), std::hypot(axis.X, axis.Y));
-                return limit > 0 ? std::min(1.0f, angle / limit) : 1.0f;
-            };
-            const float horizontal = flight->HorizontalForce / flight->Mass;
-            powered_acceleration = (aircraft.Input.X * thrust_fraction(nose, attitude.Pitch.Limit) * horizontal) *
-                    Vector3(nose.X, nose.Y, 0) +
-                (aircraft.Input.Y * thrust_fraction(side, attitude.Roll.Limit) * horizontal) *
-                    Vector3(side.X, side.Y, 0);
-            // Powered lift offsets gravity before applying the pilot's vertical input.
-            powered_acceleration.Z = aircraft.Input.Z * (flight->VerticalForce / flight->Mass);
-        }
-        // Match the original rigid body's midpoint step and publish the velocity at the end of the tick.
-        const auto midpoint = velocity + (0.5f * TickSeconds) *
-            Aircraft_Acceleration(*flight, velocity, powered_acceleration, side, piloted);
+        const auto acceleration = [&](const Matrix3D &basis, const Vector3 &speed) {
+            const auto side = basis.Get_Y_Vector();
+            Vector3 thrust(0, 0, 0);
+            if (piloted) {
+                const auto thrust_fraction = [](const Vector3 &axis, float limit) {
+                    const float angle = std::atan2(std::abs(axis.Z), std::hypot(axis.X, axis.Y));
+                    return limit > 0 ? std::min(1.0f, angle / limit) : 1.0f;
+                };
+                const auto nose = basis.Get_X_Vector();
+                const float horizontal = flight->HorizontalForce / flight->Mass;
+                thrust = (aircraft.Input.X * thrust_fraction(nose, attitude.Pitch.Limit) * horizontal) *
+                        Vector3(nose.X, nose.Y, 0) +
+                    (aircraft.Input.Y * thrust_fraction(side, attitude.Roll.Limit) * horizontal) *
+                        Vector3(side.X, side.Y, 0);
+                // Powered lift offsets gravity before applying the pilot's vertical input.
+                thrust.Z = aircraft.Input.Z * (flight->VerticalForce / flight->Mass);
+            }
+            return Aircraft_Acceleration(*flight, speed, thrust, side, piloted);
+        };
+        const auto midpoint = velocity + (0.5f * TickSeconds) * acceleration(aircraft.Transform, velocity);
         motion = midpoint * TickSeconds;
-        velocity += TickSeconds * Aircraft_Acceleration(*flight, midpoint, powered_acceleration, side, piloted);
+        velocity += TickSeconds * acceleration(midpoint_pose, midpoint);
     } else if (piloted) {
         const auto horizontal_target = FlightSpeed * (aircraft.Input.X * forward + aircraft.Input.Y * left);
         const auto change = horizontal_target - Vector3(velocity.X, velocity.Y, 0);
@@ -592,24 +649,26 @@ void HeadlessSimulation::Tick_Aircraft(std::size_t index, VehicleActor &actor,
         motion = (1.0f - travel) * (motion + toward * hit.Normal);
     }
 
-    const auto tilt = Vehicle_Tilt(pose);
-    const float target_pitch = aircraft.Input.X * attitude.Pitch.Limit;
-    const float target_roll = -std::clamp(aircraft.Input.Y + aircraft.Steering, -1.0f, 1.0f) * attitude.Roll.Limit;
-    actor.TiltRates.Set(Step_Aircraft_Tilt(attitude.Roll, tilt.X, actor.TiltRates.X, target_roll),
-        Step_Aircraft_Tilt(attitude.Pitch, tilt.Y, actor.TiltRates.Y, target_pitch));
-    if (actor.TiltRates.X != 0 || actor.TiltRates.Y != 0) {
-        const auto tilted = Tilted_Vehicle_Pose(pose.Get_Translation(), yaw, tilt + TickSeconds * actor.TiltRates);
-        if (can_rotate(tilted)) {
-            pose = tilted;
-        } else {
-            actor.TiltRates.Set(0, 0);
+    if (!powered_rotation) {
+        const auto tilt = Vehicle_Tilt(pose);
+        const float target_pitch = aircraft.Input.X * attitude.Pitch.Limit;
+        const float target_roll = -std::clamp(aircraft.Input.Y + aircraft.Steering, -1.0f, 1.0f) * attitude.Roll.Limit;
+        actor.TiltRates.Set(Step_Aircraft_Tilt(attitude.Roll, tilt.X, actor.TiltRates.X, target_roll),
+            Step_Aircraft_Tilt(attitude.Pitch, tilt.Y, actor.TiltRates.Y, target_pitch));
+        if (actor.TiltRates.X != 0 || actor.TiltRates.Y != 0) {
+            const auto tilted = Tilted_Vehicle_Pose(pose.Get_Translation(), yaw, tilt + TickSeconds * actor.TiltRates);
+            if (can_rotate(tilted)) {
+                pose = tilted;
+                angular_velocity += actor.TiltRates.X * pose.Get_X_Vector() + actor.TiltRates.Y * left;
+            } else {
+                actor.TiltRates.Set(0, 0);
+            }
         }
     }
 
     aircraft.Transform = pose;
     aircraft.Velocity = flight ? velocity : (pose.Get_Translation() - origin) / TickSeconds;
-    aircraft.AngularVelocity = actor.TiltRates.X * pose.Get_X_Vector() + actor.TiltRates.Y * left +
-        Vector3(0, 0, flight ? actor.YawRate : turn / TickSeconds);
+    aircraft.AngularVelocity = angular_velocity;
     aircraft.Falling = !piloted && !landed && aircraft.Velocity.Z < -MinMove;
     if (!piloted && !aircraft.Falling) {
         aircraft.Velocity.Set(0, 0, 0);

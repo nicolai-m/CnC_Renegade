@@ -229,14 +229,20 @@ or unpowered. Destroying a team's last power plant cuts power to its buildings.
 
 Placed VTOL aircraft use the original forward, strafe, lift, and turn inputs.
 With the default keys, Space climbs and C descends. The 50 Hz simulation uses
-the saved VTOL thrust, mass, air drag and yaw response. The aircraft pitches
-with forward and reverse input and banks with strafe and turn input. Pitch
-and bank scale the horizontal thrust. The original dampers ease vertical and
-lateral motion as the pilot releases the controls.
+the saved VTOL thrust, mass, air drag and attitude settings. The roll, pitch
+and yaw controllers apply torque about the aircraft's body axes. The server
+integrates angular momentum and orientation together using the W3D hull's
+inertia. Pitch and bank scale the horizontal thrust. The original dampers ease
+vertical and lateral motion as the pilot releases the controls.
 The rotated W3D hull must clear static and dynamic objects and the map bounds.
 Clients receive the full orientation and angular velocity in the original
 vehicle update. Use the action key to disembark after landing. An aircraft
 whose pilot disconnects descends with its engine off.
+
+A Windows client built from this source matches its predicted VTOL history by
+position and orientation. It smooths nearby corrections during turns and
+can snap when the aircraft has moved far from its predicted position. The
+shipped EA client retains its original position-based prediction correction.
 
 Mobile vehicles load their weapons and starting ammunition from the original
 presets. The driver fires when seat two is empty and can reclaim the weapon

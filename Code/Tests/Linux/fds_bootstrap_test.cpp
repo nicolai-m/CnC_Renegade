@@ -39,6 +39,7 @@
 #include "packetmgr.h"
 #include "playertype.h"
 #include "quat.h"
+#include "rbodylatency.h"
 #include "w3d_file.h"
 
 namespace {
@@ -2120,6 +2121,27 @@ void Check_Vehicle_Transport(const HeadlessCollision &collision, const HeadlessJ
     pump([&] { return SecondJoinClient.Deleted.count(vehicle); });
 }
 
+void Check_Vtol_Latency_Correction()
+{
+    const Vector3 vertical(0, 0, 1);
+    const auto yaw = [&](float angle) { return Axis_To_Quat(vertical, angle * WWMATH_PI / 180); };
+    const Vector3 server(-54.932f, 74.973f, 11.775f);
+    const Vector3 predicted(-54.926f, 74.974f, 11.876f);
+    const auto orientation = yaw(41.8f);
+    const auto old_pose = Match_Rigid_Body_History_Pose(server, orientation, predicted, yaw(-2), predicted, yaw(3));
+    const auto turn = Match_Rigid_Body_History_Pose(server, orientation, predicted, yaw(38), predicted, -yaw(46));
+    Check(turn.Fraction > 0.45f && turn.Fraction < 0.50f && turn.ErrorSquared < old_pose.ErrorSquared,
+        "VTOL history did not match the angle of a turn in place");
+
+    const auto error = orientation / yaw(-2);
+    const float distance = (server - predicted).Length2();
+    Check(distance > 0.01f && Rigid_Body_Needs_Rotation_Correction(error) &&
+        Rigid_Body_Should_Snap(distance, 0, error, true) && !Rigid_Body_Should_Snap(distance, 0, error, false),
+        "A small position error and large turn should use smooth VTOL correction");
+    Check(Rigid_Body_Should_Snap(9.1f, 0, yaw(0), false) && !Rigid_Body_Needs_Rotation_Correction(yaw(0.06f)),
+        "A VTOL must still recover from a large position error and ignore quaternion quantization noise");
+}
+
 void Check_Authored_Aircraft_Flight(const HeadlessCollision &collision)
 {
     const auto &definition = collision.Level().Vehicles().front();
@@ -2171,6 +2193,25 @@ void Check_Authored_Aircraft_Flight(const HeadlessCollision &collision)
         state.AngularVelocity.Z > 1.5f && state.Transform.Get_Z_Rotation() > heading,
         "VTOL yaw should decay when the pilot releases the control");
     advance(110);
+
+    simulation.Set_Vehicle_Input(0, Vector3(0, 0, 0), 1);
+    advance(65);
+    const auto body_yaw = [&] { return Vector3::Dot_Product(state.AngularVelocity, state.Transform.Get_Z_Vector()); };
+    const float banked_rate = body_yaw();
+    Check(state.Transform.Get_Y_Vector().Z < -0.20f && banked_rate > 2.16f && banked_rate < 2.25f &&
+        std::abs(state.AngularVelocity.Z - banked_rate) > 0.02f,
+        "VTOL yaw should use the banked fuselage axis and the preset rate on that axis, bank " +
+        std::to_string(state.Transform.Get_Y_Vector().Z) + ", body rate " + std::to_string(banked_rate) +
+        ", world rate " + std::to_string(state.AngularVelocity.Z));
+    simulation.Set_Vehicle_Input(0, Vector3(0, 0, 0));
+    for (int tick = 0; tick < 35; ++tick) {
+        const float previous_heading = state.Transform.Get_Z_Rotation();
+        advance(1);
+        const float turn = std::remainder(state.Transform.Get_Z_Rotation() - previous_heading, 2 * WWMATH_PI);
+        Check(turn >= 0, "A banked VTOL reversed heading while coasting out of a turn");
+    }
+    Check(body_yaw() > 0 && body_yaw() < 0.15f, "The body-axis yaw did not decay after steering release");
+    advance(95);
 
     simulation.Set_Vehicle_Input(0, Vector3(1, 0, 0));
     advance(1);
@@ -4259,6 +4300,7 @@ int main(int argc, char **argv)
             traffic_archive.Find("authored.ldd").value(), core.Find("objects.ddb").value(), std::nullopt);
         const auto authored_flight_collision = HeadlessCollision::Load(std::move(authored_flight_level),
             [&](const std::string &name) { return vehicles_archive.Find(name); }, vehicles_archive.Find("vehicles.dep"));
+        Check_Vtol_Latency_Correction();
         Check_Authored_Aircraft_Flight(authored_flight_collision);
         Write_Archive(data / "suspension.mix", {{"SUSPENSION.LDD", Dynamic_Data(2, false, 6, VehicleFixture::Suspension)},
             {"TRACKS.LDD", Dynamic_Data(2, false, 6, VehicleFixture::Tracks)},
