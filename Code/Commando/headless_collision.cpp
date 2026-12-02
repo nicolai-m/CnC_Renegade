@@ -622,6 +622,8 @@ struct HeadlessCollision::Loader {
                 }
                 spring.Driven = pivot.find('e', 8) != std::string::npos;
                 spring.Track = (pivot.find('l', 8) != std::string::npos) - (pivot.find('r', 8) != std::string::npos);
+                spring.Steering = pivot.find('s', 8) != std::string::npos ? 1 :
+                    pivot.find('i', 8) != std::string::npos ? -1 : (pivot.find('t', 8) != std::string::npos);
                 springs.push_back(spring);
             }
         }
@@ -765,9 +767,12 @@ HeadlessCollision::HeadlessCollision(HeadlessLevel level)
 }
 
 HeadlessCollision HeadlessCollision::Load(HeadlessLevel level, const FindAsset &find_asset,
-    const std::optional<GameDataFile> &map_dependencies)
+    const std::optional<GameDataFile> &map_dependencies, const TireSurfaces *tire_surfaces)
 {
     HeadlessCollision collision(std::move(level));
+    if (tire_surfaces) {
+        collision.SurfaceTraction = *tire_surfaces;
+    }
     Loader loader(find_asset, map_dependencies);
     const auto &objects = collision.Scene.Static_Objects();
     const auto &buildings = collision.Scene.Buildings();

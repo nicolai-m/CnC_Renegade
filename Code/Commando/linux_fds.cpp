@@ -405,16 +405,48 @@ struct ArmorData {
     std::map<unsigned, std::string> PeriodicExplosions;
 };
 
-ArmorData Load_Armor(const GameDataFile &armor)
+IniFile Read_Ini(const GameDataFile &asset, const std::string &name, IniEntryOrder *order = nullptr)
 {
-    auto file = armor.Open();
-    std::string text(armor.Length, '\0');
-    if (file->Read(text.data(), armor.Length) != armor.Length) {
-        throw std::runtime_error("Cannot read armor.ini");
+    auto file = asset.Open();
+    std::string text(asset.Length, '\0');
+    if (file->Read(text.data(), asset.Length) != asset.Length) {
+        throw std::runtime_error("Cannot read " + name);
     }
     std::istringstream input(text);
+    return Read_Ini(input, name, order);
+}
+
+HeadlessCollision::TireSurfaces Load_Tire_Surfaces(const std::optional<GameDataFile> &asset)
+{
+    HeadlessCollision::TireSurfaces surfaces{};
+    if (!asset) {
+        return surfaces;
+    }
+    const auto ini = Read_Ini(*asset, "surfaceeffects.ini");
+    for (std::size_t index = 0; index < surfaces.size(); ++index) {
+        const auto section = ini.find(Fold_Ascii(std::string(SURFACE_TYPE_STRINGS[index]) + "_Tire Rolling"));
+        if (section == ini.end()) {
+            continue;
+        }
+        const auto read = [&](const char *key, float &value) {
+            const auto text = Setting(section->second, key);
+            float parsed;
+            const auto result = std::from_chars(text.data(), text.data() + text.size(), parsed);
+            if (result.ec == std::errc{} && result.ptr == text.data() + text.size() &&
+                std::isfinite(parsed) && parsed >= 0) {
+                value = parsed;
+            }
+        };
+        read("friction", surfaces[index].Friction);
+        read("drag", surfaces[index].Drag);
+    }
+    return surfaces;
+}
+
+ArmorData Load_Armor(const GameDataFile &armor)
+{
     IniEntryOrder order;
-    const auto ini = Read_Ini(input, "armor.ini", &order);
+    const auto ini = Read_Ini(armor, "armor.ini", &order);
     const auto get = [&](const std::string &section, const std::string &key) {
         const auto found = ini.find(section);
         return found == ini.end() ? std::string{} : Setting(found->second, key);
@@ -503,6 +535,7 @@ std::vector<HeadlessMap> Load_Game_Data(const fs::path &directory, const Setting
 
     const auto armor_rules = settings.ClientBuild ? Load_Armor(armor_data) : ArmorData{};
     const auto find_core = [&](const std::string &name) { return Find_Optional_Asset(directory, core, name); };
+    const auto tire_surfaces = Load_Tire_Surfaces(find_core("surfaceeffects.ini"));
     std::vector<HeadlessMap> maps;
     maps.reserve(settings.Maps.size());
     for (const auto &map : settings.Maps) {
@@ -526,7 +559,7 @@ std::vector<HeadlessMap> Load_Game_Data(const fs::path &directory, const Setting
             auto collision = HeadlessCollision::Load(std::move(level), [&](const std::string &name) {
                 auto asset = find_core(name);
                 return asset ? asset : Find_Optional_Asset(directory, map_archives, name);
-            }, Find_Optional_Asset(directory, map_archives, stem + ".dep"));
+            }, Find_Optional_Asset(directory, map_archives, stem + ".dep"), &tire_surfaces);
             HeadlessPlayerSession::Validate_Map(collision);
             HeadlessJoinData join;
             if (settings.ClientBuild) {

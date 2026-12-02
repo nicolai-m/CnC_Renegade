@@ -7,6 +7,7 @@
 #include <memory>
 
 #include "headless_level.h"
+#include "w3d_file.h"
 
 class AABoxClass;
 class OBBoxClass;
@@ -65,7 +66,15 @@ public:
         float Radius = 1;
         bool Driven = false;
         int Track = 0; // +1 for left, -1 for right.
+        int Steering = 0; // +1 for steering, -1 for inverse steering.
     };
+
+    struct TireSurface {
+        float Friction = 0.5f;
+        float Drag = 0;
+    };
+
+    using TireSurfaces = std::array<TireSurface, SURFACE_TYPE_MAX>;
 
     struct TorqueKey {
         float Output;
@@ -74,7 +83,7 @@ public:
     };
 
     static HeadlessCollision Load(HeadlessLevel level, const FindAsset &find_asset,
-        const std::optional<GameDataFile> &map_dependencies);
+        const std::optional<GameDataFile> &map_dependencies, const TireSurfaces *tire_surfaces = nullptr);
 
     const HeadlessLevel &Level() const { return Scene; }
     std::size_t Collider_Count() const { return ColliderCount; }
@@ -83,6 +92,10 @@ public:
     const VehicleWeaponMount &Vehicle_Weapon_Mount(std::size_t index) const { return VehicleWeaponMounts[index]; }
     const std::vector<VehicleSpring> &Vehicle_Springs(std::size_t index) const { return VehicleSprings[index]; }
     const std::vector<TorqueKey> &Vehicle_Torque_Curve(std::size_t index) const { return VehicleTorqueCurves[index]; }
+    const TireSurface &Tire_Surface(uint32 surface) const
+    {
+        return SurfaceTraction[surface < SurfaceTraction.size() ? surface : SURFACE_TYPE_DEFAULT];
+    }
 
     // Cast against static W3D geometry, using a mask from coltype.h.
     std::optional<RayHit> Cast_Ray(const Vector3 &start, const Vector3 &end, unsigned mask,
@@ -115,6 +128,7 @@ private:
     std::vector<VehicleWeaponMount> VehicleWeaponMounts;
     std::vector<std::vector<VehicleSpring>> VehicleSprings;
     std::vector<std::vector<TorqueKey>> VehicleTorqueCurves;
+    TireSurfaces SurfaceTraction{};
     std::size_t ColliderCount = 0;
     std::size_t IncompleteObjects = 0;
 };

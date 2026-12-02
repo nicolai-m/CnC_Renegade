@@ -90,6 +90,11 @@ private:
         float YawRate = 0;
     };
 
+    struct GroundDriveStep {
+        std::optional<Vector3> Velocity;
+        float YawRate;
+    };
+
     OBBoxClass Vehicle_Box(std::size_t index, const Matrix3D &pose) const;
     CastResultStruct Sweep_Actors(const OBBoxClass &box, const Vector3 &move,
         std::optional<std::size_t> driver_vehicle = std::nullopt) const;
@@ -97,7 +102,7 @@ private:
         std::optional<std::size_t> driver_vehicle = std::nullopt) const;
     std::optional<Matrix3D> Find_Vehicle_Ground(std::size_t index, Matrix3D pose, float drop) const;
     void Tick_Aircraft(std::size_t index, VehicleActor &actor);
-    float Step_Ground_Drive(std::size_t index, VehicleActor &actor);
+    GroundDriveStep Step_Ground_Drive(std::size_t index, VehicleActor &actor, const Vector3 &previous_velocity);
     Matrix3D Step_Ground_Suspension(std::size_t index, VehicleActor &actor, const Matrix3D &ground,
         float raised_height, const Vector3 &previous_velocity, float yaw_rate);
     void Tick_Vehicle(std::size_t index, VehicleActor &actor);

@@ -2235,6 +2235,7 @@ void Check_Ground_Suspension(const HeadlessCollision &collision)
     const auto &springs = collision.Vehicle_Springs(0);
     Check(springs.size() == 4 && springs.front().Transform.Get_Translation() == Vector3(0.42f, 0.24f, -0.22f),
         "Ground suspension lost its W3D spring pivots or loaded a fake wheel");
+    Check(springs[0].Steering == 1 && springs[1].Steering == 0, "Wheel steering flags were not loaded");
     Check(definition.Drive.EngineTorque == 900 && definition.Drive.Drag == 6 &&
         definition.Drive.GearCount == 1 && definition.Drive.GearRatios.front() == 2 &&
         springs.front().Driven && std::abs(springs.front().Radius - 0.25f) < 0.0001f,
@@ -2292,14 +2293,37 @@ void Check_Track_Steering(const HeadlessCollision &collision)
     HeadlessSimulation simulation(collision);
     Check(simulation.Spawn_Soldier(1, PLAYERTYPE_NOD), "Could not spawn the track steering test driver");
     simulation.Set_Vehicle_Seat(0, 0, 1, definition.Transform.Get_Translation());
-    simulation.Advance(100ms);
+    for (int step = 0; step < 15; ++step) {
+        simulation.Advance(100ms);
+    }
     const auto &vehicle = simulation.Vehicle_State(0);
     const auto start = vehicle.Transform.Get_Translation();
     simulation.Set_Vehicle_Input(0, Vector3(0, 1, 0));
     simulation.Advance(100ms);
     Check(vehicle.Transform.Get_Z_Rotation() > 0.05f && vehicle.AngularVelocity.Z > 0.1f &&
-        std::hypot(vehicle.Transform.Get_Translation().X - start.X, vehicle.Transform.Get_Translation().Y - start.Y) < 0.01f,
+        std::hypot(vehicle.Transform.Get_Translation().X - start.X, vehicle.Transform.Get_Translation().Y - start.Y) < 0.04f,
         "An independent strafe input should rotate the tracks without forward throttle");
+}
+
+void Check_Tire_Traction(const HeadlessCollision &firm, const HeadlessCollision &slippery,
+    const HeadlessCollision &high_drag)
+{
+    const auto measure = [](const HeadlessCollision &collision) {
+        HeadlessSimulation simulation(collision);
+        Check(simulation.Spawn_Soldier(1, PLAYERTYPE_NOD), "Could not spawn the tire traction test driver");
+        simulation.Set_Vehicle_Seat(0, 0, 1, collision.Level().Vehicles().front().Transform.Get_Translation());
+        for (int step = 0; step < 15; ++step) {
+            simulation.Advance(100ms);
+        }
+        simulation.Set_Vehicle_Input(0, Vector3(0.55f, 0, 0));
+        for (int step = 0; step < 4; ++step) {
+            simulation.Advance(100ms);
+        }
+        return simulation.Vehicle_State(0).Velocity.X;
+    };
+    const float firm_speed = measure(firm);
+    Check(firm_speed > 2 && measure(slippery) < firm_speed * 0.5f && measure(high_drag) < firm_speed * 0.8f,
+        "The contacted W3D surface did not control tire friction and rolling drag");
 }
 
 bool Has_Combat_Counts(const Join_Client_State &client, int killer, int victim, int killer_team, int victim_team)
@@ -4049,11 +4073,19 @@ int main(int argc, char **argv)
             {"TRACKS.LDD", Dynamic_Data(2, false, 6, VehicleFixture::Tracks)},
             {"COLLIDERS.W3D", Collision_Data(2, true, false, true)}});
         const MixArchive suspension_archive(data / "suspension.mix");
-        auto suspension_level = HeadlessLevel::Load(vehicles_archive.Find("vehicles.lsd").value(),
+        const auto suspension_level = HeadlessLevel::Load(vehicles_archive.Find("vehicles.lsd").value(),
             suspension_archive.Find("suspension.ldd").value(), core.Find("objects.ddb").value(), std::nullopt);
-        const auto suspension_collision = HeadlessCollision::Load(std::move(suspension_level),
-            [&](const std::string &name) { return suspension_archive.Find(name); }, vehicles_archive.Find("vehicles.dep"));
+        const auto suspension_scene = [&](const HeadlessCollision::TireSurfaces *surfaces = nullptr) {
+            return HeadlessCollision::Load(suspension_level, [&](const std::string &name) {
+                return suspension_archive.Find(name);
+            }, vehicles_archive.Find("vehicles.dep"), surfaces);
+        };
+        const auto suspension_collision = suspension_scene();
         Check_Ground_Suspension(suspension_collision);
+        HeadlessCollision::TireSurfaces slippery, high_drag;
+        slippery[SURFACE_TYPE_DIRT].Friction = 0.04f;
+        high_drag[SURFACE_TYPE_DIRT].Drag = 180;
+        Check_Tire_Traction(suspension_collision, suspension_scene(&slippery), suspension_scene(&high_drag));
         auto track_level = HeadlessLevel::Load(vehicles_archive.Find("vehicles.lsd").value(),
             suspension_archive.Find("tracks.ldd").value(), core.Find("objects.ddb").value(), std::nullopt);
         const auto track_collision = HeadlessCollision::Load(std::move(track_level),

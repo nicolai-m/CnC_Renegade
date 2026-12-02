@@ -191,9 +191,12 @@ track pivots probe the surface along their spring axes. The saved physics
 preset supplies the spring travel, stiffness, damping, mass and gravity scale.
 Suspension moves and tilts the chassis within its collision limits. The ground
 drivetrain uses the saved torque, gearing, steering settings and air drag
-with the model's wheel radii. Wheeled vehicles coast when input expires and
-brake before reversing. Tracked vehicles accept turn or strafe to control
-the track torque. Vehicles without suspension data or spring pivots use the
+with the model's wheel radii. Each contacting wheel limits its drive, braking
+and lateral grip using the W3D surface and the tire rolling settings in
+`surfaceeffects.ini`. Steered wheels rotate those forces and their torque
+turns the chassis. Wheeled vehicles coast when input expires and brake before
+reversing. Tracked vehicles use the original fixed grip limit and accept turn
+or strafe to control the track torque. Vehicles without suspension data or spring pivots use the
 hull to follow the ground. The server uses the vehicle's current position
 and heading to find a clear exit. It
 replicates the current pose and all seats to clients, including late joins,
@@ -273,7 +276,7 @@ the hull first and then the shield, even when `CanRepairBuildings=no`. At
 zero hull health the server ejects the occupants near the wreck, sends the
 original explosion, and removes the vehicle and its collision box.
 
-Ground propulsion approximates wheel loads and grip. Aircraft contacts use
+Ground propulsion distributes weight across the vehicle's real wheels. Aircraft contacts use
 the W3D hull sweeps. Impact damage and pushing still need to be ported.
 
 `TimeLimitMinutes` starts counting down when the server starts the loaded map.
@@ -323,6 +326,7 @@ collision with a vehicle-only wall, braking when input expires, current pose
 on late joins, exit placement after driving, disconnects, and map reset.
 The dynamic collision fixture checks infantry and vehicle contacts, cars
 moving toward each other, and a car stopping at a parked aircraft.
+The tire fixture checks that the contacted W3D surface changes traction and rolling drag.
 The flight cases check thrust, the transition from climbing to hovering,
 horizontal momentum, yaw response, strafe updates, the map ceiling, late
 joins, landing, and pilot disconnects.
