@@ -79,8 +79,9 @@ The box probe uses the soldier debug box dimensions with its feet 0.25 m above
 the saved position.
 The server advances a headless simulation every 20 ms. It can place a soldier on
 an enabled team spawn with walkable ground below it and apply movement input.
-Soldiers use the debug-sized collision box, a fixed movement speed of 4 m/s,
-gravity, and sliding against static geometry. With `--check`, the server also
+Soldiers use the debug-sized collision box and slide against static geometry.
+Their presets set the run speed, gravity and jump velocity. Global settings
+set the walk and crouch speed multipliers. With `--check`, the server also
 reports whether it can place a grounded soldier for each team.
 
 Add `ClientBuildNumber` to the server's `[Settings]` to enable experimental
@@ -188,10 +189,13 @@ collision boxes from the W3D vehicle models and the infantry collision box
 for those contacts. On occupied ground vehicles, the original W3D wheel and
 track pivots probe the surface along their spring axes. The saved physics
 preset supplies the spring travel, stiffness, damping, mass and gravity scale.
-Suspension moves and tilts the chassis within its collision limits. Vehicles
-without suspension data or spring pivots use the hull to follow the ground.
-The server brakes when driving input expires and
-uses the vehicle's current position and heading to find a clear exit. It
+Suspension moves and tilts the chassis within its collision limits. The ground
+drivetrain uses the saved torque, gearing, steering settings and air drag
+with the model's wheel radii. Wheeled vehicles coast when input expires and
+brake before reversing. Tracked vehicles accept turn or strafe to control
+the track torque. Vehicles without suspension data or spring pivots use the
+hull to follow the ground. The server uses the vehicle's current position
+and heading to find a clear exit. It
 replicates the current pose and all seats to clients, including late joins,
 and clears each occupant's seat on exit or disconnect. The vehicle becomes
 neutral when the last occupant leaves.
@@ -268,8 +272,8 @@ the hull first and then the shield, even when `CanRepairBuildings=no`. At
 zero hull health the server ejects the occupants near the wreck, sends the
 original explosion, and removes the vehicle and its collision box.
 
-Driving and flight use simplified propulsion and movement. Impact damage
-and pushing still need to be ported.
+Ground propulsion approximates wheel loads and grip. Translational flight
+uses simplified physics. Impact damage and pushing still need to be ported.
 
 `TimeLimitMinutes` starts counting down when the server starts the loaded map.
 Clients receive the remaining round time when joining and after loading the
