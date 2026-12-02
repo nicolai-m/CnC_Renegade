@@ -37,6 +37,7 @@
 
 
 #include "rbody.h"
+#include "rbodylatency.h"
 #include "pscene.h"
 #include "boxrobj.h"
 #include "physcoltest.h"
@@ -100,16 +101,16 @@ public:
 	RBodyHistoryClass(void);
 	~RBodyHistoryClass(void);
 
-	void		Init(const RigidBodyStateStruct & state);
+	void		Init(const RigidBodyStateStruct & state,bool match_orientation);
 	void		Update_History(const RigidBodyStateStruct & state, float dt);
 	void		Compute_Old_State(float dt,RigidBodyStateStruct * set_state);
-	void		Apply_Correction(const RigidBodyStateStruct & error,float fraction);
+	void		Apply_Correction(const RigidBodyStateStruct & error,float fraction,bool world_orientation);
 
 	int		History_Count(void) { return RBODY_SNAPSHOT_COUNT; }
 	const RigidBodyStateStruct & Get_Historical_State(int i) { return SnapshotArray[Wrap_Index(HeadIndex + i)]; }
 	const Vector3 & Get_Historical_Position(int i) { return SnapshotArray[Wrap_Index(HeadIndex + i)].Position; }
 
-	void		Find_Nearest_State(const RigidBodyStateStruct & input,RigidBodyStateStruct * output);
+	void		Find_Nearest_State(const RigidBodyStateStruct & input,RigidBodyStateStruct * output,bool match_orientation);
 
 private:
 
@@ -148,8 +149,18 @@ RBodyHistoryClass::~RBodyHistoryClass(void)
 	}
 }
 
-void RBodyHistoryClass::Init(const RigidBodyStateStruct & state)
+void RBodyHistoryClass::Init(const RigidBodyStateStruct & state,bool match_orientation)
 {
+	if (match_orientation) {
+		// Seed a stationary history so pose matching starts with valid angles before real samples arrive.
+		for (int i=0; i<RBODY_SNAPSHOT_COUNT; i++) {
+			StateSnapshotStruct & snapshot = SnapshotArray[Wrap_Index(HeadIndex + i)];
+			snapshot = state;
+			snapshot.Age = i * RBODY_SNAPSHOT_INTERVAL;
+		}
+		return;
+	}
+
 	int next_older_index = Wrap_Index(HeadIndex + 1);
 
 	SnapshotArray[HeadIndex] = state;
@@ -213,7 +224,7 @@ void RBodyHistoryClass::Compute_Old_State(float t,RigidBodyStateStruct * set_sta
 	RigidBodyStateStruct::Lerp(SnapshotArray[prev_index],SnapshotArray[next_index],fraction,set_state);
 }
 
-void RBodyHistoryClass::Apply_Correction(const RigidBodyStateStruct & error,float fraction)
+void RBodyHistoryClass::Apply_Correction(const RigidBodyStateStruct & error,float fraction,bool world_orientation)
 {
 #if (!RBODY_HISTORY_NO_CORRECTION)
 	for (int counter=0; counter<RBODY_SNAPSHOT_COUNT; counter++) {
@@ -221,7 +232,8 @@ void RBodyHistoryClass::Apply_Correction(const RigidBodyStateStruct & error,floa
 
 		RigidBodyStateStruct ideal_state = SnapshotArray[index];
 		ideal_state.Position += error.Position;
-		ideal_state.Orientation = ideal_state.Orientation * error.Orientation;
+		ideal_state.Orientation = world_orientation ? error.Orientation * ideal_state.Orientation :
+			ideal_state.Orientation * error.Orientation;
 		ideal_state.LMomentum += error.LMomentum;
 		ideal_state.AMomentum += error.AMomentum;
 
@@ -231,13 +243,16 @@ void RBodyHistoryClass::Apply_Correction(const RigidBodyStateStruct & error,floa
 #endif
 #if RBODYHISTORY_LERP_CORRECTION
 		lerp_fraction = fraction * (RBODY_HISTORY_MIN_TIME - SnapshotArray[index].Age) / RBODY_HISTORY_MIN_TIME;
+		if (world_orientation) {
+			lerp_fraction = WWMath::Clamp(lerp_fraction,0.0f,fraction);
+		}
 #endif
 		RigidBodyStateStruct::Lerp(SnapshotArray[index],ideal_state,lerp_fraction,&(SnapshotArray[index]));
 	}
 #endif
 }
 
-void RBodyHistoryClass::Find_Nearest_State(const RigidBodyStateStruct & input,RigidBodyStateStruct * output)
+void RBodyHistoryClass::Find_Nearest_State(const RigidBodyStateStruct & input,RigidBodyStateStruct * output,bool match_orientation)
 {
 	/*
 	** Find the nearest line segment
@@ -251,13 +266,22 @@ void RBodyHistoryClass::Find_Nearest_State(const RigidBodyStateStruct & input,Ri
 		int index0 = Wrap_Index(HeadIndex + counter);
 		int index1 = Wrap_Index(index0 + 1);
 
-		LineSegClass segment(SnapshotArray[index0].Position,SnapshotArray[index1].Position);
-
-		Vector3 point = segment.Find_Point_Closest_To(input.Position);
-		float dist = (point - input.Position).Length();
+		const StateSnapshotStruct & start = SnapshotArray[index0];
+		const StateSnapshotStruct & end = SnapshotArray[index1];
+		float dist;
 		float fraction = 0.0f;
-		if (segment.Get_Length() > 0.0f) {
-			fraction = (point - segment.Get_P0()).Length() / segment.Get_Length();
+		if (match_orientation) {
+			const RigidBodyHistoryMatch match = Match_Rigid_Body_History_Pose(input.Position,input.Orientation,
+				start.Position,start.Orientation,end.Position,end.Orientation);
+			dist = match.ErrorSquared;
+			fraction = match.Fraction;
+		} else {
+			LineSegClass segment(start.Position,end.Position);
+			Vector3 point = segment.Find_Point_Closest_To(input.Position);
+			dist = (point - input.Position).Length();
+			if (segment.Get_Length() > 0.0f) {
+				fraction = (point - segment.Get_P0()).Length() / segment.Get_Length();
+			}
 		}
 
 #if 0
@@ -270,7 +294,7 @@ void RBodyHistoryClass::Find_Nearest_State(const RigidBodyStateStruct & input,Ri
 		vdot = Vector3::Dot_Product(vel,history_vel); 
 #endif
 		
-		if ((dist < min_dist) /*&& (vdot >= 0.0f)*/) {
+		if (result_index0 < 0 || dist < min_dist) {
 			min_dist = dist;
 			result_fraction = fraction;
 			result_index0 = index0;
@@ -842,9 +866,10 @@ void RigidBodyClass::Network_Latency_State_Update
 	/*
 	** Allocate a history object if needed
 	*/
+	const bool vtol = As_VTOLVehicleClass() != NULL;
 	if (History == NULL) {
 		History = new RBodyHistoryClass;
-		History->Init(LastKnownState);
+		History->Init(LastKnownState,vtol);
 	}
 	WWASSERT(History != NULL);
 
@@ -852,7 +877,7 @@ void RigidBodyClass::Network_Latency_State_Update
 	** Search our history to find the point nearest this server update
 	*/
 	RigidBodyStateStruct nearest_state;
-	History->Find_Nearest_State(LastKnownState,&nearest_state);
+	History->Find_Nearest_State(LastKnownState,&nearest_state,vtol);
 
 	/*
 	** Now, compute the correction to apply to our current state
@@ -866,7 +891,8 @@ void RigidBodyClass::Network_Latency_State_Update
 
 void RigidBodyClass::Network_Latency_Error_Correction(float dt)
 {
-	if (LatencyError.Position.Length2() > 0.01f) {
+	const bool vtol = As_VTOLVehicleClass() != NULL;
+	if (LatencyError.Position.Length2() > 0.01f || (vtol && Rigid_Body_Needs_Rotation_Correction(LatencyError.Orientation))) {
 
 #ifdef WWDEBUG
 		if (!LatencyError.Is_Valid()) {
@@ -886,7 +912,8 @@ void RigidBodyClass::Network_Latency_Error_Correction(float dt)
 		*/
 		RigidBodyStateStruct ideal_state(State);
 		ideal_state.Position += LatencyError.Position;
-		ideal_state.Orientation = ideal_state.Orientation * LatencyError.Orientation;
+		ideal_state.Orientation = vtol ? LatencyError.Orientation * ideal_state.Orientation :
+			ideal_state.Orientation * LatencyError.Orientation;
 		ideal_state.LMomentum += LatencyError.LMomentum;
 		ideal_state.AMomentum += LatencyError.AMomentum;
 
@@ -901,18 +928,8 @@ void RigidBodyClass::Network_Latency_Error_Correction(float dt)
 		** We'll pop whenever the position error is large and the 
 		** velocity sent from the server is small.
 		*/
-		const float POP_POSITION_ERROR2 = 3.0f * 3.0f;
-		const float POP_MAX_VELOCITY2 = 0.5f * 0.5f;
-		const float POP_ANGLE_ERROR = 0.966f;				// cos(theta/2) for 30 degrees
-
-		bool pop = (	(LatencyError.Position.Length2() > POP_POSITION_ERROR2) &&
-							((LastKnownState.LMomentum * MassInv).Length2() < POP_MAX_VELOCITY2));
-
-		float cos_half_theta = LatencyError.Orientation.W;
-
-		if (WWMath::Fabs(cos_half_theta) < POP_ANGLE_ERROR) {
-			pop = true;			
-		}
+		const bool pop = Rigid_Body_Should_Snap(LatencyError.Position.Length2(),
+			(LastKnownState.LMomentum * MassInv).Length2(),LatencyError.Orientation,!vtol);
 
 		if (pop == true) {
 
@@ -920,15 +937,12 @@ void RigidBodyClass::Network_Latency_Error_Correction(float dt)
 			** Jump to the last given state
 			*/
 			State = LastKnownState;
-			History->Init(LastKnownState);
+			History->Init(LastKnownState,vtol);
 
 			/*
 			** Clear the latency error
 			*/
-			LatencyError.Position.Set(0,0,0);
-			LatencyError.Orientation.Set(0,0,0);
-			LatencyError.LMomentum.Set(0,0,0);
-			LatencyError.AMomentum.Set(0,0,0);
+			LatencyError.Reset();
 
 		} else {
 
@@ -944,7 +958,7 @@ void RigidBodyClass::Network_Latency_Error_Correction(float dt)
 			fraction = WWMath::Clamp(fraction,0.0f,0.5f);
 
 			RigidBodyStateStruct::Lerp(State,ideal_state,fraction,&State);
-			History->Apply_Correction(LatencyError,fraction);
+			History->Apply_Correction(LatencyError,fraction,vtol);
 
 			/*
 			** Recalculate the remaining error
@@ -1617,7 +1631,8 @@ Vector3 avel0 = AngularVelocity;
 	** If we have any latency error, attempt to correct it
 	*/
 	Assert_State_Valid();
-	if (LatencyError.Position.Length2() > 0.001f) {
+	if (LatencyError.Position.Length2() > 0.001f ||
+		(As_VTOLVehicleClass() != NULL && Rigid_Body_Needs_Rotation_Correction(LatencyError.Orientation))) {
 		Network_Latency_Error_Correction(dt);
 	}
 	Assert_State_Valid();
