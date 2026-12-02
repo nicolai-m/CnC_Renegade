@@ -275,7 +275,7 @@ std::string Collision_Data(uint32 last_vertex = 2, bool with_vehicle = false, bo
             parts(W3D_CHUNK_HLOD_AGGREGATE_ARRAY, with_vehicle ? 6 : 4, aggregates)) + vehicle_geometry;
 }
 
-enum class VehicleFixture { None, Ground, Traffic, Flight, Defense, BuildingDefense, Suspension, Tracks };
+enum class VehicleFixture { None, Ground, Traffic, Flight, AuthoredFlight, Defense, BuildingDefense, Suspension, Tracks };
 
 std::string Dynamic_Data(float spawn_y = 2, bool with_buildings = false, float gdi_spawn_x = 6,
     VehicleFixture vehicle_fixture = VehicleFixture::None, bool weapon_angles = false)
@@ -285,7 +285,8 @@ std::string Dynamic_Data(float spawn_y = 2, bool with_buildings = false, float g
         return Chunk(1014991133, Chunk(1014991054,
             Micro(1, id) + Micro(2, transform) + Micro(3, definition) + Micro(6, uint8{1}), false));
     };
-    const bool solitary_vehicle = vehicle_fixture == VehicleFixture::Ground || vehicle_fixture == VehicleFixture::Flight ||
+    const bool aircraft = vehicle_fixture == VehicleFixture::Flight || vehicle_fixture == VehicleFixture::AuthoredFlight;
+    const bool solitary_vehicle = vehicle_fixture == VehicleFixture::Ground || aircraft ||
         vehicle_fixture == VehicleFixture::Suspension || vehicle_fixture == VehicleFixture::Tracks;
     const bool building_defense = vehicle_fixture == VehicleFixture::BuildingDefense;
     const auto spawners = Chunk(916991657, spawner(10, 100, -6, building_defense ? 2 : (solitary_vehicle ? 1.15f : spawn_y)) +
@@ -323,7 +324,8 @@ std::string Dynamic_Data(float spawn_y = 2, bool with_buildings = false, float g
                 Micro(6, 50.0f) + Micro(7, 50.0f) + Micro(8, sint32{23}) +
                 Micro(13, 0.5f) + Micro(14, 15.0f), false) + saved_weapon));
         const std::array<float, 12> transform{1, 0, 0, x, 0, 1, 0, 2, 0, 0, 1, preset == 311 ? 0.33f : 0.25f};
-        const sint32 physics_preset = preset == 311 ? 503 : preset == 313 ? 505 :
+        const sint32 physics_preset = preset == 311 ? (vehicle_fixture == VehicleFixture::AuthoredFlight ? 506 : 503) :
+            preset == 313 ? 505 :
             (vehicle_fixture == VehicleFixture::Suspension ? 504 : 0);
         const auto physical = Chunk(0x00100100, Bytes(pointer + uint32{0x28}), false) + Chunk(0x00100101,
             Chunk(0x00660055, Micro(2, pointer) + Micro(6, physics_preset), false) + Chunk(0x00660056,
@@ -334,7 +336,7 @@ std::string Dynamic_Data(float spawn_y = 2, bool with_buildings = false, float g
         place_vehicle(0x10203040, 312, 0.5f, true);
         place_vehicle(0x10203140, 312, -4.25f); // Same preset without the script attached.
     } else if (vehicle_fixture != VehicleFixture::None && !building_defense) {
-        const sint32 preset = vehicle_fixture == VehicleFixture::Flight ? 311 :
+        const sint32 preset = aircraft ? 311 :
             (vehicle_fixture == VehicleFixture::Tracks ? 313 : 310);
         place_vehicle(0x10203040, preset, -7.02f);
     }
@@ -554,10 +556,16 @@ std::string Definitions(bool with_repair_weapon = false, VehicleArmament vehicle
         Chunk(930991701, Micro(1, 10.0f), false)));
     const auto charge_physics = Chunk(0x20506, Chunk(0x00100101,
         Chunk(0x100, Micro(1, sint32{502}), false) + Chunk(0x04486001, Micro(1, 1.5f), false)));
-    const auto aircraft_physics = Chunk(CHUNKID_WWPHYS_BEGIN + 0x50e, Chunk(0x00100101,
-        Chunk(408000936, Chunk(0x100, Micro(1, sint32{503}), false)) +
-        Chunk(408000937, Micro(2, 0.20f) + Micro(3, 0.31f) + Micro(4, 42.0f) +
-            Micro(5, 12.0f) + Micro(6, 40.0f) + Micro(7, 11.0f), false)));
+    const auto aircraft_physics = [](sint32 id, bool with_forces) {
+        const auto rigid_body = with_forces ? Chunk(0x04486001, Micro(0, 1500.0f) + Micro(1, 1.25f), false) +
+            Chunk(0x01106651, Micro(0, 75.0f), false) : "";
+        const auto forces = with_forces ? Micro(0, 35000.0f) + Micro(1, 30000.0f) +
+            Micro(8, 2.2f) + Micro(9, 6.0f) : "";
+        return Chunk(CHUNKID_WWPHYS_BEGIN + 0x50e, Chunk(0x00100101,
+            Chunk(408000936, Chunk(0x100, Micro(1, id), false) + rigid_body) +
+            Chunk(408000937, forces + Micro(2, 0.20f) + Micro(3, 0.31f) + Micro(4, 42.0f) +
+                Micro(5, 12.0f) + Micro(6, 40.0f) + Micro(7, 11.0f), false)));
+    };
     const auto springs = Chunk(405001520, Micro(0, 3000.0f) + Micro(1, 350.0f) +
         Micro(2, 0.50f) + Micro(4, 0.07f), false);
     const auto suspension_physics = Chunk(CHUNKID_WWPHYS_BEGIN + 0x509, Chunk(0x00100101,
@@ -641,7 +649,7 @@ std::string Definitions(bool with_repair_weapon = false, VehicleArmament vehicle
     };
     return Chunk(CHUNKID_SAVELOAD_DEFMGR, Chunk(0x101,
         definition(100, PLAYERTYPE_NOD) + definition(200, PLAYERTYPE_GDI) + vehicle(310, 0) + vehicle(311, 3) +
-        vehicle(313, 1) + aircraft_physics + suspension_physics + track_physics +
+        vehicle(313, 1) + aircraft_physics(503, false) + aircraft_physics(506, true) + suspension_physics + track_physics +
         (vehicle_armament == VehicleArmament::Standard ? vehicle(312, 4) : "") +
         (vehicle_armament == VehicleArmament::Obelisk ? vehicle(82080086, 4) : "") +
         building(300, "plant") + building(301, "base") + terminal +
@@ -2090,6 +2098,71 @@ void Check_Vehicle_Transport(const HeadlessCollision &collision, const HeadlessJ
         "The vehicle did not become neutral after the last passenger left");
     session.Reset_Map(maps.front().Collision);
     pump([&] { return SecondJoinClient.Deleted.count(vehicle); });
+}
+
+void Check_Authored_Aircraft_Flight(const HeadlessCollision &collision)
+{
+    const auto &definition = collision.Level().Vehicles().front();
+    Check(definition.Flight && definition.Flight->Mass == 1500 && definition.Flight->GravityScale == 1.25f &&
+        definition.Flight->AirDrag == 75 && definition.Flight->VerticalForce == 35000 &&
+        definition.Flight->HorizontalForce == 30000 && definition.Flight->MaxYawRate == 2.2f &&
+        definition.Flight->YawGain == 6, "VTOL did not load the saved flight forces and yaw response");
+    HeadlessSimulation simulation(collision);
+    Check(simulation.Spawn_Soldier(1, PLAYERTYPE_NOD), "Could not spawn the VTOL flight test pilot");
+    simulation.Set_Vehicle_Seat(0, 0, 1, definition.Transform.Get_Translation());
+    const auto &state = simulation.Vehicle_State(0);
+    const auto advance = [&](int ticks) {
+        for (int tick = 0; tick < ticks; ++tick) {
+            simulation.Advance(HeadlessSimulation::TickInterval);
+        }
+    };
+
+    simulation.Set_Vehicle_Input(0, Vector3(0, 0, 1));
+    advance(1);
+    Check(state.Velocity.Z > 0.45f && state.Velocity.Z < 0.47f, "VTOL takeoff ignored lift divided by mass");
+    advance(69);
+    const float climb_speed = state.Velocity.Z;
+    const float release_height = state.Transform.Get_Translation().Z;
+    Check(climb_speed > 10 && climb_speed < 11.3f, "VTOL climb did not follow preset thrust, damping and drag");
+    simulation.Set_Vehicle_Input(0, Vector3(0, 0, 0));
+    advance(12);
+    Check(state.Velocity.Z > 6 && state.Velocity.Z < climb_speed &&
+        state.Transform.Get_Translation().Z > release_height + 1.7f,
+        "VTOL should ease into a hover with the original vertical damping");
+    float height = state.Transform.Get_Translation().Z;
+    for (int i = 0; i < 160; ++i) {
+        advance(1);
+        const float next = state.Transform.Get_Translation().Z;
+        Check(next >= height && state.Velocity.Z >= 0, "VTOL reversed during the climb-to-hover transition");
+        height = next;
+    }
+    Check(height < 19 && state.Velocity.Z < 0.08f, "VTOL did not settle into a hover below the ceiling");
+
+    simulation.Set_Vehicle_Input(0, Vector3(0, 0, 0), 1);
+    advance(1);
+    Check(state.AngularVelocity.Z > 0.20f && state.AngularVelocity.Z < 0.28f,
+        "VTOL yaw did not accelerate toward the preset rate");
+    advance(19);
+    const float yaw_rate = state.AngularVelocity.Z;
+    const float heading = state.Transform.Get_Z_Rotation();
+    simulation.Set_Vehicle_Input(0, Vector3(0, 0, 0));
+    advance(1);
+    Check(yaw_rate > 1.8f && yaw_rate < 2.2f && state.AngularVelocity.Z < yaw_rate &&
+        state.AngularVelocity.Z > 1.5f && state.Transform.Get_Z_Rotation() > heading,
+        "VTOL yaw should decay when the pilot releases the control");
+    advance(110);
+
+    simulation.Set_Vehicle_Input(0, Vector3(1, 0, 0));
+    advance(1);
+    Check(std::hypot(state.Velocity.X, state.Velocity.Y) < 0.01f,
+        "A level VTOL applied forward thrust before pitching");
+    advance(24);
+    const float forward_speed = std::hypot(state.Velocity.X, state.Velocity.Y);
+    simulation.Set_Vehicle_Input(0, Vector3(0, 0, 0));
+    advance(10);
+    const float coasting = std::hypot(state.Velocity.X, state.Velocity.Y);
+    Check(forward_speed > 2.5f && coasting > 0.9f * forward_speed && coasting < forward_speed,
+        "VTOL forward speed did not follow tilt-scaled thrust and air drag");
 }
 
 void Check_Vehicle_Contacts(const HeadlessCollision &collision)
@@ -3954,7 +4027,8 @@ int main(int argc, char **argv)
             [&](const std::string &name) { return vehicles_archive.Find(name); }, vehicles_archive.Find("vehicles.dep"));
         Check_Vehicle_Transport(vehicles_collision, charge_join_data);
         Write_Archive(data / "C&C_Traffic.mix", {{"TRAFFIC.LDD", Dynamic_Data(2, false, 6, VehicleFixture::Traffic)},
-            {"FLIGHT.LDD", Dynamic_Data(2, false, 6, VehicleFixture::Flight)}});
+            {"FLIGHT.LDD", Dynamic_Data(2, false, 6, VehicleFixture::Flight)},
+            {"AUTHORED.LDD", Dynamic_Data(2, false, 6, VehicleFixture::AuthoredFlight)}});
         const MixArchive traffic_archive(data / "C&C_Traffic.mix");
         auto traffic_level = HeadlessLevel::Load(vehicles_archive.Find("vehicles.lsd").value(),
             traffic_archive.Find("traffic.ldd").value(), core.Find("objects.ddb").value(), std::nullopt);
@@ -3966,6 +4040,11 @@ int main(int argc, char **argv)
         const auto flight_collision = HeadlessCollision::Load(std::move(flight_level),
             [&](const std::string &name) { return vehicles_archive.Find(name); }, vehicles_archive.Find("vehicles.dep"));
         Check_Vehicle_Transport(flight_collision, charge_join_data);
+        auto authored_flight_level = HeadlessLevel::Load(vehicles_archive.Find("vehicles.lsd").value(),
+            traffic_archive.Find("authored.ldd").value(), core.Find("objects.ddb").value(), std::nullopt);
+        const auto authored_flight_collision = HeadlessCollision::Load(std::move(authored_flight_level),
+            [&](const std::string &name) { return vehicles_archive.Find(name); }, vehicles_archive.Find("vehicles.dep"));
+        Check_Authored_Aircraft_Flight(authored_flight_collision);
         Write_Archive(data / "suspension.mix", {{"SUSPENSION.LDD", Dynamic_Data(2, false, 6, VehicleFixture::Suspension)},
             {"TRACKS.LDD", Dynamic_Data(2, false, 6, VehicleFixture::Tracks)},
             {"COLLIDERS.W3D", Collision_Data(2, true, false, true)}});

@@ -87,6 +87,7 @@ private:
         Vector2 TiltRates{0, 0}; // Roll and pitch rates.
         std::size_t Gear = 0;
         float ShiftRemaining = 0;
+        float YawRate = 0;
     };
 
     OBBoxClass Vehicle_Box(std::size_t index, const Matrix3D &pose) const;

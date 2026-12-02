@@ -218,10 +218,11 @@ ammo and impact presets and stop acquiring targets and firing when destroyed
 or unpowered. Destroying a team's last power plant cuts power to its buildings.
 
 Placed VTOL aircraft use the original forward, strafe, lift, and turn inputs.
-With the default keys, Space climbs and C descends. The server simulates flight
-at 50 Hz and reads the pitch and roll limits, gains, and damping from the
-original VTOL physics preset. The aircraft pitches with forward and reverse
-input, banks with strafe and turn input, and levels out when those inputs end.
+With the default keys, Space climbs and C descends. The 50 Hz simulation uses
+the saved VTOL thrust, mass, air drag and yaw response. The aircraft pitches
+with forward and reverse input and banks with strafe and turn input. Pitch
+and bank scale the horizontal thrust. The original dampers ease vertical and
+lateral motion as the pilot releases the controls.
 The rotated W3D hull must clear static and dynamic objects and the map bounds.
 Clients receive the full orientation and angular velocity in the original
 vehicle update. Use the action key to disembark after landing. An aircraft
@@ -272,8 +273,8 @@ the hull first and then the shield, even when `CanRepairBuildings=no`. At
 zero hull health the server ejects the occupants near the wreck, sends the
 original explosion, and removes the vehicle and its collision box.
 
-Ground propulsion approximates wheel loads and grip. Translational flight
-uses simplified physics. Impact damage and pushing still need to be ported.
+Ground propulsion approximates wheel loads and grip. Aircraft contacts use
+the W3D hull sweeps. Impact damage and pushing still need to be ported.
 
 `TimeLimitMinutes` starts counting down when the server starts the loaded map.
 Clients receive the remaining round time when joining and after loading the
@@ -322,8 +323,9 @@ collision with a vehicle-only wall, braking when input expires, current pose
 on late joins, exit placement after driving, disconnects, and map reset.
 The dynamic collision fixture checks infantry and vehicle contacts, cars
 moving toward each other, and a car stopping at a parked aircraft.
-The flight case checks takeoff, turn and strafe updates, the map ceiling,
-hover after input timeout, late joins, landing, and pilot disconnects.
+The flight cases check thrust, the transition from climbing to hovering,
+horizontal momentum, yaw response, strafe updates, the map ceiling, late
+joins, landing, and pilot disconnects.
 The vehicle combat case checks hull and shield damage, repair order and limits,
 occupant ejection, explosion damage, and removal for late joiners. It also
 checks C4 attachment and detonation on a moving vehicle and silent removal

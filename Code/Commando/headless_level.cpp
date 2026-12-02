@@ -146,6 +146,8 @@ constexpr uint32 DefenseDefinitionVariables = 7311607;
 
 struct VehiclePhysicsDefinition {
     HeadlessLevel::AircraftAttitude Attitude;
+    HeadlessLevel::AircraftFlight Flight;
+    bool HasFlightForces = false;
     HeadlessLevel::GroundSuspension Suspension;
     HeadlessLevel::GroundDrive Drive;
 };
@@ -163,6 +165,7 @@ void Read_Vehicle_Physics_Definition(LevelReader &reader, int &definition_id, Ve
 {
     reader.Require(depth < 24, "Vehicle physics definition chunks are nested too deeply");
     auto &attitude = physics.Attitude;
+    auto &flight = physics.Flight;
     auto &suspension = physics.Suspension;
     auto &drive = physics.Drive;
     reader.Each_Chunk([&](uint32 part) {
@@ -175,12 +178,22 @@ void Read_Vehicle_Physics_Definition(LevelReader &reader, int &definition_id, Ve
         } else if (part == VtolDefinitionVariables) {
             reader.Each_Micro([&](uint32 field) {
                 switch (field) {
+                case 0:
+                    flight.VerticalForce = reader.Value<float>();
+                    physics.HasFlightForces = true;
+                    break;
+                case 1:
+                    flight.HorizontalForce = reader.Value<float>();
+                    physics.HasFlightForces = true;
+                    break;
                 case 2: attitude.Pitch.Limit = reader.Value<float>(); break;
                 case 3: attitude.Roll.Limit = reader.Value<float>(); break;
                 case 4: attitude.Pitch.Gain = reader.Value<float>(); break;
                 case 5: attitude.Pitch.Damping = reader.Value<float>(); break;
                 case 6: attitude.Roll.Gain = reader.Value<float>(); break;
                 case 7: attitude.Roll.Damping = reader.Value<float>(); break;
+                case 8: flight.MaxYawRate = reader.Value<float>(); break;
+                case 9: flight.YawGain = reader.Value<float>(); break;
                 }
             });
         } else if (part == VehiclePhysicsVariables) {
@@ -893,9 +906,24 @@ void HeadlessLevel::Load_Dynamic(const GameDataFile &data, const GameDataFile &d
             vehicle.Tracked = definition->second.Kind == VehicleDefinition::Tank;
             vehicle.Aircraft = definition->second.Kind == VehicleDefinition::Flying;
             const auto physics_definition = map.Physics.find(part->second.DefinitionId);
+            const auto nonnegative = [](float value) { return std::isfinite(value) && value >= 0; };
             if (vehicle.Aircraft) {
                 if (physics_definition != map.Physics.end()) {
-                    vehicle.Attitude = physics_definition->second.Attitude;
+                    const auto &physics = physics_definition->second;
+                    vehicle.Attitude = physics.Attitude;
+                    if (physics.HasFlightForces) {
+                        auto flight = physics.Flight;
+                        flight.Mass = physics.Suspension.Mass;
+                        flight.GravityScale = physics.Suspension.GravityScale;
+                        flight.AirDrag = physics.Drive.Drag;
+                        reader.Require(std::isfinite(flight.Mass) && flight.Mass > 0 &&
+                            nonnegative(flight.GravityScale) && nonnegative(flight.AirDrag / flight.Mass) &&
+                            nonnegative(flight.VerticalForce / flight.Mass) &&
+                            nonnegative(flight.HorizontalForce / flight.Mass) &&
+                            nonnegative(flight.MaxYawRate) && nonnegative(flight.YawGain),
+                            "Invalid VTOL flight controller");
+                        vehicle.Flight = flight;
+                    }
                 }
                 const auto valid_attitude_axis = [](const AircraftAttitude::Axis &axis) {
                     return std::abs(axis.Limit) < WWMATH_PI / 2 && std::isfinite(axis.Gain) && axis.Gain >= 0 &&
@@ -905,7 +933,6 @@ void HeadlessLevel::Load_Dynamic(const GameDataFile &data, const GameDataFile &d
                     "Invalid aircraft pitch or roll controller");
             } else if (vehicle.UsesVehiclePhysics && physics_definition != map.Physics.end()) {
                 const auto &suspension = physics_definition->second.Suspension;
-                const auto nonnegative = [](float value) { return std::isfinite(value) && value >= 0; };
                 reader.Require(std::isfinite(suspension.Mass) && suspension.Mass > 0 &&
                     nonnegative(suspension.Spring) && nonnegative(suspension.Damping) &&
                     nonnegative(suspension.Travel) && nonnegative(suspension.GravityScale) &&

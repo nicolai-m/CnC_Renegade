@@ -80,6 +80,16 @@ public:
         Axis Roll{0.3490659f};
     };
 
+    struct AircraftFlight {
+        float Mass = 1;
+        float GravityScale = 1;
+        float AirDrag = 0;
+        float VerticalForce = 0;
+        float HorizontalForce = 0;
+        float MaxYawRate = 3.1415927f;
+        float YawGain = 5;
+    };
+
     struct GroundSuspension {
         float Mass = 1;
         float GravityScale = 1;
@@ -143,6 +153,7 @@ public:
         std::optional<std::size_t> ParentBuilding;
         BuildingWeapon Role = BuildingWeapon::GuardGun;
         AircraftAttitude Attitude;
+        std::optional<AircraftFlight> Flight;
         std::optional<GroundSuspension> Suspension;
         GroundDrive Drive;
     };
