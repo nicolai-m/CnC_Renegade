@@ -592,7 +592,7 @@ bool HeadlessPlayerSession::Use_Vehicle(int peer_id, Peer &peer)
         peer.DetonateRemoteCharges = false;
         peer.InputRemaining = {};
         vehicle.PlayerType = soldier.PlayerType;
-        vehicle.PublishAircraftLanding = false;
+        vehicle.PublishRest = false;
         if (seat == state.Seats.begin()) {
             vehicle.DriverIsGunner = false;
         }
@@ -633,7 +633,7 @@ bool HeadlessPlayerSession::Release_Occupant(int peer_id, Peer &peer, VehicleExi
         peer.DefenseChanged = true;
         return true;
     }
-    Vehicles[index].PublishAircraftLanding = Simulation.Vehicle_State(index).Falling;
+    Vehicles[index].PublishRest = Simulation.Vehicle_State(index).Falling;
     Broadcast_Vehicle(index, NetworkObjectClass::BIT_RARE);
     return true;
 }
@@ -1994,9 +1994,14 @@ void HeadlessPlayerSession::Advance(HeadlessSimulation::Clock::duration elapsed)
             if (std::exchange(vehicle.DefenseChanged, false)) {
                 Broadcast_Vehicle(index, NetworkObjectClass::BIT_OCCASIONAL);
             }
-            if (state.Driver() != 0 || state.Falling || vehicle.Defense || (vehicle.Weapon && Vehicle_Gunner(index) != 0)) {
+            const bool unpiloted_motion = state.Falling || state.GroundMotion;
+            const bool moved_on_ground = std::exchange(vehicle.GroundMotionRevision, state.GroundMotionRevision) !=
+                state.GroundMotionRevision;
+            vehicle.PublishRest |= unpiloted_motion;
+            if (state.Driver() != 0 || unpiloted_motion || vehicle.Defense ||
+                (vehicle.Weapon && Vehicle_Gunner(index) != 0)) {
                 Broadcast_Vehicle(index, NetworkObjectClass::BIT_FREQUENT);
-            } else if (std::exchange(vehicle.PublishAircraftLanding, false)) {
+            } else if (std::exchange(vehicle.PublishRest, false) || moved_on_ground) {
                 // Finish the unreliable motion stream as well as reliably publishing the parked pose.
                 Broadcast_Vehicle(index, NetworkObjectClass::BIT_FREQUENT);
                 Broadcast_Vehicle(index, NetworkObjectClass::BIT_RARE);

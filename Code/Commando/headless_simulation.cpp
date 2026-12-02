@@ -51,6 +51,9 @@ constexpr float AircraftLandingProbe = 0.22f;
 constexpr float MaxSuspensionAcceleration = 50.0f; // WheelClass::Compute_Suspension_Force.
 constexpr float MaxGroundTilt = 0.65f;
 constexpr float MaxGroundTiltRate = 3.0f;
+constexpr float GroundImpactRestitution = 0.01f; // RigidBodyClass contact response.
+constexpr float GroundRestSpeed = 0.05f;
+constexpr float GroundRestYawRate = 0.05f;
 
 OBBoxClass Oriented(const AABoxClass &box)
 {
@@ -71,6 +74,32 @@ std::optional<HeadlessCollision::RayHit> Ground_Wheel_Contact(const HeadlessColl
     // Include contacts at full compression, where a model pivot can lie on the surface.
     const auto hit = collision.Cast_Ray(anchor + ContactClearance * axis, anchor - travel * axis, VehicleMask);
     return hit && !hit->StartsInside && hit->Normal.Z >= WalkableNormalZ ? hit : std::nullopt;
+}
+
+float Ground_Yaw_Inertia(const OBBoxClass &hull, float mass)
+{
+    const auto &extent = hull.Extent;
+    return mass * std::max(0.01f, (extent.X * extent.X + extent.Y * extent.Y) / 3);
+}
+
+Vector3 Ground_Contact_Center(const OBBoxClass &first, const OBBoxClass &second, const Vector3 &normal)
+{
+    // Use the midpoint across the overlapping faces so a centered hit does not add corner torque.
+    const Vector3 tangent(-normal.Y, normal.X, 0);
+    const auto range = [&](const OBBoxClass &box) {
+        float radius = 0;
+        const std::array axes{box.Basis.Get_X_Vector(), box.Basis.Get_Y_Vector(), box.Basis.Get_Z_Vector()};
+        for (int axis = 0; axis < 3; ++axis) {
+            radius += box.Extent[axis] * std::abs(Vector3::Dot_Product(tangent, axes[axis]));
+        }
+        const float center = Vector3::Dot_Product(tangent, box.Center);
+        return Vector2(center - radius, center + radius);
+    };
+    const auto a = range(first);
+    const auto b = range(second);
+    const auto center = 0.5f * (first.Center + second.Center);
+    const float mid = 0.5f * (std::max(a.X, b.X) + std::min(a.Y, b.Y));
+    return center + (mid - Vector3::Dot_Product(center, tangent)) * tangent;
 }
 
 Vector3 Limit_Aircraft_Motion(const HeadlessLevel::Bounds &world, const OBBoxClass &hull, Vector3 motion)
@@ -263,10 +292,13 @@ void HeadlessSimulation::Set_Vehicle_Seat(std::size_t index, std::size_t seat, i
     }
     vehicle.State.Input.Set(0, 0, 0);
     vehicle.State.Steering = 0;
-    vehicle.State.Velocity.Set(0, 0, 0);
-    vehicle.State.AngularVelocity.Set(0, 0, 0);
-    vehicle.TiltRates.Set(0, 0);
-    vehicle.YawRate = 0;
+    if (!seated || !vehicle.State.GroundMotion) {
+        vehicle.State.Velocity.Set(0, 0, 0);
+        vehicle.State.AngularVelocity.Set(0, 0, 0);
+        vehicle.TiltRates.Set(0, 0);
+        vehicle.YawRate = 0;
+    }
+    vehicle.State.GroundMotion = false;
     vehicle.State.Falling = vehicle.Active && !seated && Collision.get().Level().Vehicles()[index].Aircraft;
     vehicle.Speed = 0;
     vehicle.Gear = 0;
@@ -297,16 +329,22 @@ void HeadlessSimulation::Deactivate_Vehicle(std::size_t index)
 {
     Vehicles[index].Active = false;
     Vehicles[index].State.Falling = false;
+    Vehicles[index].State.GroundMotion = false;
 }
 
 CastResultStruct HeadlessSimulation::Sweep_Actors(const OBBoxClass &box, const Vector3 &move,
-    std::optional<std::size_t> driver_vehicle) const
+    std::optional<std::size_t> driver_vehicle, std::optional<std::size_t> *hit_vehicle) const
 {
     CastResultStruct contact;
+    if (hit_vehicle) {
+        hit_vehicle->reset();
+    }
     const auto &definitions = Collision.get().Level().Vehicles();
     for (std::size_t index = 0; index < Vehicles.size(); ++index) {
         if (index != driver_vehicle && definitions[index].UsesVehiclePhysics && Vehicles[index].Active) {
-            CollisionMath::Collide(box, move, Vehicle_Bounds(index), Still, &contact);
+            if (CollisionMath::Collide(box, move, Vehicle_Bounds(index), Still, &contact) && hit_vehicle) {
+                *hit_vehicle = index;
+            }
             if (contact.StartBad) {
                 return contact;
             }
@@ -315,7 +353,10 @@ CastResultStruct HeadlessSimulation::Sweep_Actors(const OBBoxClass &box, const V
     if (driver_vehicle) {
         for (const auto &[id, soldier] : Soldiers) {
             if (soldier.Solid && !soldier.Seated) {
-                CollisionMath::Collide(box, move, Soldier_Bounds(soldier.State.Position), Still, &contact);
+                if (CollisionMath::Collide(box, move, Soldier_Bounds(soldier.State.Position), Still, &contact) &&
+                    hit_vehicle) {
+                    hit_vehicle->reset();
+                }
                 if (contact.StartBad) {
                     break;
                 }
@@ -642,7 +683,8 @@ HeadlessSimulation::GroundDriveStep HeadlessSimulation::Step_Ground_Drive(std::s
     // Distribute the static weight across the model's real wheels. Hull sweeps still resolve impacts.
     const float static_load = mass * Gravity * vehicle.Suspension->GravityScale *
         drive.TractionMultiplier / springs.size();
-    const bool braking = !vehicle.Tracked && speed * throttle < 0 && std::abs(speed) > ReverseBrakeSpeed;
+    const bool braking = !vehicle.Tracked && (actor.State.Driver() == 0 ||
+        (speed * throttle < 0 && std::abs(speed) > ReverseBrakeSpeed));
     const float penalty_gain = vehicle.Tracked ? 1.0f / 5 : springs.size() < 4 ? 1.0f / 3 : 1.0f / 7.5f;
     const float turn_scale = 1 - std::abs(steering) * (1 - drive.TrackTurnTorqueScale);
     const float track_torque = drive.EngineTorque * turn_scale;
@@ -732,14 +774,70 @@ HeadlessSimulation::GroundDriveStep HeadlessSimulation::Step_Ground_Drive(std::s
         force += wheel_force;
         yaw_torque += Vector3::Cross_Product(contact.Lever, wheel_force).Z;
     }
-    const auto extent = collision.Vehicle_Hull(index).Extent;
-    const float inertia = mass * std::max(0.01f, (extent.X * extent.X + extent.Y * extent.Y) / 3);
+    const float inertia = Ground_Yaw_Inertia(collision.Vehicle_Hull(index), mass);
     const auto velocity = planar_speed + (TickSeconds / mass) * Vector3(force.X, force.Y, 0);
     const float yaw = actor.YawRate + TickSeconds * yaw_torque / inertia;
     return {velocity, std::clamp(yaw, -MaxGroundTiltRate, MaxGroundTiltRate)};
 }
 
-void HeadlessSimulation::Tick_Vehicle(std::size_t index, VehicleActor &actor)
+bool HeadlessSimulation::Can_Transfer_Ground_Impact(std::size_t index) const
+{
+    const auto &collision = Collision.get();
+    const auto &vehicle = collision.Level().Vehicles()[index];
+    return vehicle.Suspension && vehicle.Drive.EngineTorque > 0 && !collision.Vehicle_Springs(index).empty();
+}
+
+void HeadlessSimulation::Check_Ground_Rest(VehicleActor &actor)
+{
+    auto &state = actor.State;
+    state.GroundMotion = std::hypot(state.Velocity.X, state.Velocity.Y) > GroundRestSpeed ||
+        std::abs(actor.YawRate) > GroundRestYawRate;
+    if (!state.GroundMotion) {
+        state.Velocity.Set(0, 0, 0);
+        state.AngularVelocity.Set(0, 0, 0);
+        actor.YawRate = 0;
+        actor.TiltRates.Set(0, 0);
+    }
+}
+
+void HeadlessSimulation::Resolve_Ground_Impacts(const std::vector<GroundImpact> &impacts)
+{
+    const auto &collision = Collision.get();
+    const auto &definitions = collision.Level().Vehicles();
+    for (const auto &hit : impacts) {
+        auto &first = Vehicles[hit.Vehicle];
+        auto &second = Vehicles[hit.Other];
+        const float mass_a = definitions[hit.Vehicle].Suspension->Mass;
+        const float mass_b = definitions[hit.Other].Suspension->Mass;
+        const float inverse_yaw_a = 1 / Ground_Yaw_Inertia(collision.Vehicle_Hull(hit.Vehicle), mass_a);
+        const float inverse_yaw_b = 1 / Ground_Yaw_Inertia(collision.Vehicle_Hull(hit.Other), mass_b);
+        const float lever_a = Vector3::Cross_Product(hit.Point - first.State.Transform.Get_Translation(), hit.Normal).Z;
+        const float lever_b = Vector3::Cross_Product(hit.Point - second.State.Transform.Get_Translation(), hit.Normal).Z;
+        const float relative = Vector3::Dot_Product(first.State.Velocity - second.State.Velocity, hit.Normal) +
+            lever_a * first.YawRate - lever_b * second.YawRate;
+        if (relative >= -MinMove) {
+            continue;
+        }
+        const float impulse = -(1 + GroundImpactRestitution) * relative /
+            (1 / mass_a + 1 / mass_b + lever_a * lever_a * inverse_yaw_a + lever_b * lever_b * inverse_yaw_b);
+        const auto apply = [&](VehicleActor &actor, float delta_speed, float delta_yaw) {
+            actor.State.Velocity += delta_speed * hit.Normal;
+            const float previous_yaw = actor.YawRate;
+            actor.YawRate = std::clamp(previous_yaw + delta_yaw, -MaxGroundTiltRate, MaxGroundTiltRate);
+            actor.State.AngularVelocity.Z += actor.YawRate - previous_yaw;
+            if (actor.State.Driver() == 0) {
+                Check_Ground_Rest(actor);
+                if (actor.State.GroundMotion) {
+                    ++actor.State.GroundMotionRevision;
+                }
+            }
+        };
+        apply(first, impulse / mass_a, impulse * lever_a * inverse_yaw_a);
+        apply(second, -impulse / mass_b, -impulse * lever_b * inverse_yaw_b);
+    }
+}
+
+void HeadlessSimulation::Tick_Vehicle(std::size_t index, VehicleActor &actor, std::vector<GroundImpact> &impacts)
 {
     auto &vehicle = actor.State;
     const auto &collision = Collision.get();
@@ -751,10 +849,14 @@ void HeadlessSimulation::Tick_Vehicle(std::size_t index, VehicleActor &actor)
     const auto previous_velocity = vehicle.Velocity;
     const bool suspended = !collision.Vehicle_Springs(index).empty();
     vehicle.Velocity.Set(0, 0, 0);
-    if (vehicle.Driver() == 0 || (!suspended && vehicle.Input.X == 0 && vehicle.Input.Y == 0 &&
+    const bool pushed = std::exchange(vehicle.GroundMotion, false);
+    if ((vehicle.Driver() == 0 && !pushed) || (!suspended && vehicle.Input.X == 0 && vehicle.Input.Y == 0 &&
         vehicle.Steering == 0 && actor.Speed == 0)) {
         vehicle.AngularVelocity.Set(0, 0, 0);
         return;
+    }
+    if (pushed) {
+        ++vehicle.GroundMotionRevision;
     }
 
     const float drop = suspended ? VehicleGroundDrop + definition.Suspension->Travel : VehicleGroundDrop;
@@ -801,6 +903,7 @@ void HeadlessSimulation::Tick_Vehicle(std::size_t index, VehicleActor &actor)
 
     const auto forward = pose.Get_X_Vector();
     Vector3 travel = TickSeconds * drive.Velocity.value_or(actor.Speed * Vector3(forward.X, forward.Y, 0));
+    std::optional<GroundImpact> impact;
     if (travel.Length2() > MinMove * MinMove) {
         if (const auto obstacle = collision.Sweep_Box(Vehicle_Box(index, pose), travel, VehicleMask)) {
             travel *= Travel_Fraction(travel, obstacle->Fraction, obstacle->Normal, VehicleClearance);
@@ -817,11 +920,20 @@ void HeadlessSimulation::Tick_Vehicle(std::size_t index, VehicleActor &actor)
             }
         }
         // The terrain step must never lift the chassis over a soldier or another vehicle.
-        const auto contact = Sweep_Actors(chassis, travel, index);
+        std::optional<std::size_t> other;
+        const auto contact = Sweep_Actors(chassis, travel, index, &other);
         if (contact.StartBad || contact.Fraction < 1.0f) {
+            Vector3 normal(contact.Normal.X, contact.Normal.Y, 0);
+            if (!contact.StartBad && drive.Velocity && other && Can_Transfer_Ground_Impact(*other) &&
+                normal.Length2() > MinMove) {
+                normal.Normalize();
+                auto at_contact = chassis;
+                at_contact.Center += contact.Fraction * travel;
+                impact = GroundImpact{index, *other, normal, Ground_Contact_Center(at_contact, Vehicle_Bounds(*other), normal)};
+            }
             travel *= Travel_Fraction(travel, contact.Fraction, contact.Normal, VehicleClearance);
             actor.Speed = 0;
-            if (drive.Velocity) {
+            if (drive.Velocity && !impact) {
                 drive.Velocity->Set(0, 0, 0);
             }
         }
@@ -855,6 +967,15 @@ void HeadlessSimulation::Tick_Vehicle(std::size_t index, VehicleActor &actor)
     const float yaw = next_pose.Get_Z_Rotation();
     vehicle.AngularVelocity = actor.TiltRates.X * next_pose.Get_X_Vector() +
         actor.TiltRates.Y * Vector3(-std::sin(yaw), std::cos(yaw), 0) + Vector3(0, 0, yaw_rate);
+    if (pushed) {
+        Check_Ground_Rest(actor);
+    }
+    if (impact && std::none_of(impacts.begin(), impacts.end(), [&](const GroundImpact &other) {
+        return (other.Vehicle == impact->Vehicle && other.Other == impact->Other) ||
+            (other.Vehicle == impact->Other && other.Other == impact->Vehicle);
+    })) {
+        impacts.push_back(*impact);
+    }
 }
 
 void HeadlessSimulation::Advance(Clock::duration elapsed)
@@ -904,10 +1025,11 @@ void HeadlessSimulation::Slide_Soldier(Soldier &soldier, Vector3 move) const
 
 void HeadlessSimulation::Tick()
 {
+    std::vector<GroundImpact> impacts;
     for (std::size_t index = 0; index < Vehicles.size(); ++index) {
         if (Vehicles[index].Active) {
             auto &vehicle = Vehicles[index];
-            Tick_Vehicle(index, vehicle);
+            Tick_Vehicle(index, vehicle, impacts);
             const auto &offsets = Collision.get().Vehicle_Weapon_Mount(index).Seats;
             for (std::size_t seat = 0; seat < vehicle.State.Seats.size(); ++seat) {
                 const int occupant = vehicle.State.Seats[seat];
@@ -917,6 +1039,8 @@ void HeadlessSimulation::Tick()
             }
         }
     }
+    // Resolve each pair once using both bodies' velocities for this tick.
+    Resolve_Ground_Impacts(impacts);
     for (auto &entry : Soldiers) {
         auto &actor = entry.second;
         if (actor.Seated) {

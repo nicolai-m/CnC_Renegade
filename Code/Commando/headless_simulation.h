@@ -40,6 +40,8 @@ public:
         Vector3 Input{0, 0, 0}; // Forward, left and up in vehicle space.
         float Steering = 0;
         bool Falling = false;
+        bool GroundMotion = false; // An unoccupied ground vehicle moving after an impact.
+        std::uint64_t GroundMotionRevision = 0;
 
         int Driver() const { return Seats.empty() ? 0 : Seats.front(); }
     };
@@ -95,9 +97,17 @@ private:
         float YawRate;
     };
 
+    struct GroundImpact {
+        std::size_t Vehicle;
+        std::size_t Other;
+        Vector3 Normal;
+        Vector3 Point;
+    };
+
     OBBoxClass Vehicle_Box(std::size_t index, const Matrix3D &pose) const;
     CastResultStruct Sweep_Actors(const OBBoxClass &box, const Vector3 &move,
-        std::optional<std::size_t> driver_vehicle = std::nullopt) const;
+        std::optional<std::size_t> driver_vehicle = std::nullopt,
+        std::optional<std::size_t> *hit_vehicle = nullptr) const;
     CastResultStruct Sweep_Solid(const OBBoxClass &box, const Vector3 &move, unsigned mask,
         std::optional<std::size_t> driver_vehicle = std::nullopt) const;
     std::optional<Matrix3D> Find_Vehicle_Ground(std::size_t index, Matrix3D pose, float drop) const;
@@ -105,7 +115,10 @@ private:
     GroundDriveStep Step_Ground_Drive(std::size_t index, VehicleActor &actor, const Vector3 &previous_velocity);
     Matrix3D Step_Ground_Suspension(std::size_t index, VehicleActor &actor, const Matrix3D &ground,
         float raised_height, const Vector3 &previous_velocity, float yaw_rate);
-    void Tick_Vehicle(std::size_t index, VehicleActor &actor);
+    bool Can_Transfer_Ground_Impact(std::size_t index) const;
+    static void Check_Ground_Rest(VehicleActor &actor);
+    void Resolve_Ground_Impacts(const std::vector<GroundImpact> &impacts);
+    void Tick_Vehicle(std::size_t index, VehicleActor &actor, std::vector<GroundImpact> &impacts);
     bool Exit_Blocked_By_Infantry(const AABoxClass &bounds) const;
     std::optional<Vector3> Find_Stand_Position(const Vector3 &position, float drop) const;
     void Slide_Soldier(Soldier &soldier, Vector3 move) const;

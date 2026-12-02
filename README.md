@@ -183,8 +183,8 @@ at an original entry zone to take the first free seat. Allies can share a
 vehicle up to the preset capacity. The driver seat controls movement and
 can be refilled while passengers stay aboard. The server processes
 acceleration, reverse and steering from the original controls at 50 Hz.
-Vehicles follow the ground and stop at static obstacles, other vehicles, and
-standing soldiers. Infantry can walk around vehicle hulls. The server uses the
+Vehicles follow the ground and stop at static obstacles and standing soldiers.
+Infantry can walk around vehicle hulls. The server uses the
 collision boxes from the W3D vehicle models and the infantry collision box
 for those contacts. On occupied ground vehicles, the original W3D wheel and
 track pivots probe the surface along their spring axes. The saved physics
@@ -196,9 +196,12 @@ and lateral grip using the W3D surface and the tire rolling settings in
 `surfaceeffects.ini`. Steered wheels rotate those forces and their torque
 turns the chassis. Wheeled vehicles coast when input expires and brake before
 reversing. Tracked vehicles use the original fixed grip limit and accept turn
-or strafe to control the track torque. Vehicles without suspension data or spring pivots use the
-hull to follow the ground. The server uses the vehicle's current position
-and heading to find a clear exit. It
+or strafe to control the track torque. Ground vehicles with saved drivetrain
+and suspension data exchange collision impulses based on their masses and
+contact position. An empty vehicle can roll and turn after contact. Clients
+receive its moving poses and its parked pose after it stops. Vehicles without
+suspension data or spring pivots use the hull to follow the ground. The server
+uses the vehicle's current position and heading to find a clear exit. It
 replicates the current pose and all seats to clients, including late joins,
 and clears each occupant's seat on exit or disconnect. The vehicle becomes
 neutral when the last occupant leaves.
@@ -276,8 +279,8 @@ the hull first and then the shield, even when `CanRepairBuildings=no`. At
 zero hull health the server ejects the occupants near the wreck, sends the
 original explosion, and removes the vehicle and its collision box.
 
-Ground propulsion distributes weight across the vehicle's real wheels. Aircraft contacts use
-the W3D hull sweeps. Impact damage and pushing still need to be ported.
+Aircraft contacts use W3D hull sweeps. Impact damage and collision impulses
+involving aircraft or infantry still need to be ported.
 
 `TimeLimitMinutes` starts counting down when the server starts the loaded map.
 Clients receive the remaining round time when joining and after loading the

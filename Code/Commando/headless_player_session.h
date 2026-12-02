@@ -205,7 +205,8 @@ private:
         unsigned Skin;
         unsigned ShieldType;
         bool DefenseChanged = false;
-        bool PublishAircraftLanding = false;
+        bool PublishRest = false;
+        std::uint64_t GroundMotionRevision = 0;
         std::optional<HeadlessSpawnWeapon> Weapon;
         WeaponCycle WeaponAction{WeaponState::Ready};
         bool DriverIsGunner = false;
