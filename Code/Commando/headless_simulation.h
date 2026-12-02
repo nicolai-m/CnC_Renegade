@@ -21,6 +21,7 @@ struct CastResultStruct;
 class HeadlessSimulation {
 public:
     using Clock = std::chrono::steady_clock;
+    using VehicleContactHandler = std::function<void(std::size_t vehicle, int soldier)>;
     static constexpr std::chrono::milliseconds TickInterval{20};
 
     struct Soldier {
@@ -67,7 +68,7 @@ public:
     Vector3 Find_Wreck_Exit(std::size_t index, std::size_t seat) const;
     void Deactivate_Vehicle(std::size_t index);
     OBBoxClass Vehicle_Bounds(std::size_t index) const;
-    void Advance(Clock::duration elapsed);
+    void Advance(Clock::duration elapsed, const VehicleContactHandler &on_vehicle_contact = {});
 
 private:
     struct Actor {
@@ -104,25 +105,34 @@ private:
         Vector3 Point;
     };
 
+    struct ActorHit {
+        std::optional<std::size_t> Vehicle;
+        int Soldier = 0;
+    };
+
     OBBoxClass Vehicle_Box(std::size_t index, const Matrix3D &pose) const;
     CastResultStruct Sweep_Actors(const OBBoxClass &box, const Vector3 &move,
-        std::optional<std::size_t> driver_vehicle = std::nullopt,
-        std::optional<std::size_t> *hit_vehicle = nullptr) const;
+        std::optional<std::size_t> driver_vehicle = std::nullopt, ActorHit *actor = nullptr) const;
     CastResultStruct Sweep_Solid(const OBBoxClass &box, const Vector3 &move, unsigned mask,
-        std::optional<std::size_t> driver_vehicle = std::nullopt) const;
+        std::optional<std::size_t> driver_vehicle = std::nullopt, ActorHit *actor = nullptr) const;
+    CastResultStruct Sweep_Moving_Vehicle(const OBBoxClass &box, const Vector3 &move, std::size_t index,
+        const Vector3 &velocity, unsigned mask, const VehicleContactHandler &on_vehicle_contact, ActorHit &actor);
+    bool Hit_Soldier(std::size_t vehicle, int soldier, const Vector3 &velocity,
+        const VehicleContactHandler &on_vehicle_contact);
     std::optional<Matrix3D> Find_Vehicle_Ground(std::size_t index, Matrix3D pose, float drop) const;
-    void Tick_Aircraft(std::size_t index, VehicleActor &actor);
+    void Tick_Aircraft(std::size_t index, VehicleActor &actor, const VehicleContactHandler &on_vehicle_contact);
     GroundDriveStep Step_Ground_Drive(std::size_t index, VehicleActor &actor, const Vector3 &previous_velocity);
     Matrix3D Step_Ground_Suspension(std::size_t index, VehicleActor &actor, const Matrix3D &ground,
         float raised_height, const Vector3 &previous_velocity, float yaw_rate);
     bool Can_Transfer_Ground_Impact(std::size_t index) const;
     static void Check_Ground_Rest(VehicleActor &actor);
     void Resolve_Ground_Impacts(const std::vector<GroundImpact> &impacts);
-    void Tick_Vehicle(std::size_t index, VehicleActor &actor, std::vector<GroundImpact> &impacts);
+    void Tick_Vehicle(std::size_t index, VehicleActor &actor, std::vector<GroundImpact> &impacts,
+        const VehicleContactHandler &on_vehicle_contact);
     bool Exit_Blocked_By_Infantry(const AABoxClass &bounds) const;
     std::optional<Vector3> Find_Stand_Position(const Vector3 &position, float drop) const;
-    void Slide_Soldier(Soldier &soldier, Vector3 move) const;
-    void Tick();
+    void Slide_Soldier(int id, Soldier &soldier, Vector3 move, const VehicleContactHandler &on_vehicle_contact);
+    void Tick(const VehicleContactHandler &on_vehicle_contact);
 
     std::reference_wrapper<const HeadlessCollision> Collision;
     std::map<int, Actor> Soldiers;

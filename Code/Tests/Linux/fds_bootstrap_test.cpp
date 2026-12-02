@@ -283,7 +283,7 @@ std::string Collision_Data(uint32 last_vertex = 2, bool with_vehicle = false, bo
 }
 
 enum class VehicleFixture {
-    None, Ground, Traffic, Flight, AuthoredFlight, Defense, BuildingDefense, Suspension, Tracks, GroundImpact
+    None, Ground, Traffic, Flight, AuthoredFlight, Defense, BuildingDefense, Suspension, Tracks, GroundImpact, AlliedImpact
 };
 
 std::string Dynamic_Data(float spawn_y = 2, bool with_buildings = false, float gdi_spawn_x = 6,
@@ -299,7 +299,9 @@ std::string Dynamic_Data(float spawn_y = 2, bool with_buildings = false, float g
     const bool solitary_vehicle = vehicle_fixture == VehicleFixture::Ground || aircraft ||
         vehicle_fixture == VehicleFixture::Suspension || vehicle_fixture == VehicleFixture::Tracks || ground_impact;
     const bool building_defense = vehicle_fixture == VehicleFixture::BuildingDefense;
-    const auto spawners = Chunk(916991657, spawner(10, 100, -6, building_defense ? 2 : (solitary_vehicle ? 1.15f : spawn_y)) +
+    const float nod_spawn_x = vehicle_fixture == VehicleFixture::AlliedImpact ? -5.0f : -6.0f;
+    const auto spawners = Chunk(916991657, spawner(10, 100, nod_spawn_x,
+        building_defense ? 2 : (solitary_vehicle ? 1.15f : spawn_y)) +
         spawner(20, 200, gdi_spawn_x, spawn_y));
     auto building = [](sint32 preset, sint32 id, std::array<float, 3> position, float health,
                         sint32 team = PLAYERTYPE_GDI, uint32 observer = 0, bool powered = false) {
@@ -644,7 +646,8 @@ std::string Definitions(bool with_repair_weapon = false, VehicleArmament vehicle
             Chunk(0x100, Micro(1, preset), false) +
             armament + defense +
             Chunk(909991657, Micro(20, sint32{651}) + sight, false) +
-            Chunk(930991657, Micro(1, type) + Micro(27, uint8{type == 4}) + Micro(32, sint32{type == 4 ? 0 : 2}), false) +
+            Chunk(930991657, Micro(1, type) + Micro(27, uint8{type == 4}) +
+                (preset == 310 ? Micro(29, 3.0f) : "") + Micro(32, sint32{type == 4 ? 0 : 2}), false) +
             Chunk(0x11051106, Micro(1, sint32{8}) + Micro(2, entry_zone), false) +
             Chunk(0x11051106, Micro(1, sint32{9}) + Micro(4, exit_transform), false)));
     };
@@ -2407,6 +2410,105 @@ bool Has_Combat_Counts(const Join_Client_State &client, int killer, int victim, 
         client.KillMessages == std::vector<Counts>{{killer, victim}};
 }
 
+enum class InfantryContact { Enemy, Slow, Ally };
+
+void Check_Vehicle_Infantry_Impact(const HeadlessCollision &collision, const HeadlessJoinData &data, InfantryContact test)
+{
+    Check(collision.Level().Vehicles().front().SquishVelocity == 3, "Vehicle lost the saved impact speed threshold");
+    FirstJoinClient = {};
+    SecondJoinClient = {};
+    const std::vector<HeadlessMap> maps{{"C&C_Test.mix", collision, data}};
+    HeadlessJoinOptions options;
+    options.Owner = u"FixtureHost";
+    options.Title = u"Join fixture";
+    options.Motd = u"Ready";
+    options.Password = u"testpass";
+    options.Address = htonl(INADDR_LOOPBACK);
+    options.TimeLimit = 23;
+    options.FriendlyFire = true;
+    cConnection server;
+    Check(server.Init_As_Server(0, 16, true, INADDR_LOOPBACK), "Could not bind the vehicle impact test server");
+    server.Set_Bandwidth_Budget_Out(TestBandwidth);
+    JoinPort = server.Get_Local_Port();
+    JoinKey = data.VersionKey;
+    HeadlessPlayerSession session(maps.front().Collision, server);
+    HeadlessJoin join(server, session, maps, options);
+    server.Install_Application_Acceptance_Handler([&](cPacket &packet) { return join.Accept(packet); });
+    server.Install_Conn_Handler([&](int id) { join.Connected(id); });
+    int received = 0;
+    server.Install_Server_Packet_Handler([&](cPacket &packet, int id) {
+        join.Receive(packet, id);
+        ++received;
+    });
+
+    cConnection first;
+    cConnection second;
+    const auto pump = [&](const auto &ready) {
+        Pump_Clients({&first, &second}, [&] {
+            server.Service_Read();
+            server.Service_Send(true);
+            return ready();
+        });
+    };
+    Connect_Join_Client(first, u"First", u"testpass", JoinKey, Receive_First_Join);
+    Connect_Join_Client(second, u"Second", u"testpass", JoinKey, Receive_Second_Join);
+    pump([&] { return FirstJoinClient.OptionsTime && SecondJoinClient.OptionsTime; });
+    Send_Bio(first, u"First", PLAYERTYPE_NOD, 1, "C&C_Test.mix");
+    Send_Bio(second, u"Second", test == InfantryContact::Ally ? PLAYERTYPE_NOD : PLAYERTYPE_GDI, 1, "C&C_Test.mix");
+    pump([&] { return FirstJoinClient.Soldiers.size() == 2 && SecondJoinClient.Soldiers.size() == 2; });
+    const int driver = FirstJoinClient.Soldiers.at(1);
+    const int victim = FirstJoinClient.Soldiers.at(2);
+    const int vehicle = FirstJoinClient.VehicleFrames.begin()->first;
+    const auto starting = FirstJoinClient.Vitals.at(victim);
+    const float vehicle_start = FirstJoinClient.VehicleFrames.at(vehicle).Position.X;
+    const auto send = [&](bool create, ULONG buttons, bool move, bool reverse = false) {
+        const int before = received;
+        cPacket packet;
+        Write_Movement(packet, FirstControlObject, create ? 1 : 0, driver, {6, 0, 1.62f}, 21, 8,
+            buttons, 0, move, 128, reverse);
+        first.Send_Packet_To_Individual(packet, SERVER_RHOST_ID, create ? SEND_RELIABLE : SEND_UNRELIABLE);
+        pump([&] { return received > before; });
+    };
+    if (test == InfantryContact::Ally) {
+        // Both teammates spawn ahead of the car. Back the driver into the entry zone.
+        for (int step = 0; step < 4; ++step) {
+            send(step == 0, 0, true, true);
+            session.Advance(100ms);
+        }
+        pump([&] { return FirstJoinClient.X.at(driver) < -5.7f; });
+    }
+    constexpr ULONG action = 1u << ControlClass::BOOLEAN_ACTION;
+    send(test != InfantryContact::Ally, action, false);
+    pump([&] { return SecondJoinClient.VehicleDriver.at(vehicle) == driver; });
+    for (int step = 0; step < 13; ++step) {
+        send(false, 0, true);
+        session.Advance(100ms);
+        join.Update_Combat();
+    }
+
+    if (test == InfantryContact::Enemy) {
+        const auto defeated = [&](const Join_Client_State &client) {
+            const auto &vitals = client.Vitals.at(victim);
+            return vitals.Dead && vitals.Health == 0 && vitals.Shield == 0 &&
+                client.VehicleFrames.at(vehicle).Position.X > -5.4f &&
+                Has_Combat_Counts(client, 1, 2, PLAYERTYPE_NOD, PLAYERTYPE_GDI);
+        };
+        pump([&] { return defeated(FirstJoinClient) && defeated(SecondJoinClient); });
+        return;
+    }
+
+    const float stop = test == InfantryContact::Ally ? -5.8f : -6.84f;
+    pump([&] { return std::abs(SecondJoinClient.VehicleFrames.at(vehicle).Position.X - stop) < 0.22f &&
+        SecondJoinClient.VehicleFrames.at(vehicle).Position.X > vehicle_start + 0.1f &&
+        std::abs(SecondJoinClient.VehicleFrames.at(vehicle).Velocity.X) < 0.1f; });
+    for (const auto *client : {&FirstJoinClient, &SecondJoinClient}) {
+        const auto &vitals = client->Vitals.at(victim);
+        Check(!vitals.Dead && vitals.Health == starting.Health && vitals.Shield == starting.Shield &&
+            client->KillMessages.empty() && client->PlayerCounts.at(client->Players.at(2)).second == 0,
+            "A slow contact or friendly-fire setting allowed a vehicle to injure a protected soldier");
+    }
+}
+
 void Check_Building_Combat(const HeadlessCollision &collision, bool ends_game,
     const HeadlessJoinData *charge_data = nullptr, bool remote = false)
 {
@@ -4121,6 +4223,22 @@ int main(int argc, char **argv)
         const auto vehicles_collision = HeadlessCollision::Load(std::move(vehicles_level),
             [&](const std::string &name) { return vehicles_archive.Find(name); }, vehicles_archive.Find("vehicles.dep"));
         Check_Vehicle_Transport(vehicles_collision, charge_join_data);
+        Write_Archive(data / "infantrycontacts.mix", {
+            {"ENEMY.LDD", Dynamic_Data(2, false, -5, VehicleFixture::Ground)},
+            {"SLOW.LDD", Dynamic_Data(2, false, -6.05f, VehicleFixture::Ground)},
+            {"ALLY.LDD", Dynamic_Data(2, false, 6, VehicleFixture::AlliedImpact)}});
+        const MixArchive infantry_contacts(data / "infantrycontacts.mix");
+        const HeadlessArmorTable impact_armor{{17, {{0.5f, 0}, {1, 0}}}, {23, {{2, 0}, {1, 1}}}};
+        const auto impact_join_data = Load_Headless_Join_Data(838, impact_armor, core.Find("strings.tdb").value(),
+            core.Find("objects.ddb").value(), std::nullopt, [](const std::string &) { return std::nullopt; });
+        for (const auto &[name, test] : {std::pair{"enemy.ldd", InfantryContact::Enemy},
+                std::pair{"slow.ldd", InfantryContact::Slow}, std::pair{"ally.ldd", InfantryContact::Ally}}) {
+            auto impact_level = HeadlessLevel::Load(vehicles_archive.Find("vehicles.lsd").value(),
+                infantry_contacts.Find(name).value(), core.Find("objects.ddb").value(), std::nullopt);
+            const auto impact_collision = HeadlessCollision::Load(std::move(impact_level),
+                [&](const std::string &asset) { return vehicles_archive.Find(asset); }, vehicles_archive.Find("vehicles.dep"));
+            Check_Vehicle_Infantry_Impact(impact_collision, impact_join_data, test);
+        }
         Write_Archive(data / "C&C_Traffic.mix", {{"TRAFFIC.LDD", Dynamic_Data(2, false, 6, VehicleFixture::Traffic)},
             {"FLIGHT.LDD", Dynamic_Data(2, false, 6, VehicleFixture::Flight)},
             {"AUTHORED.LDD", Dynamic_Data(2, false, 6, VehicleFixture::AuthoredFlight)}});
@@ -4134,6 +4252,8 @@ int main(int argc, char **argv)
             traffic_archive.Find("flight.ldd").value(), core.Find("objects.ddb").value(), std::nullopt);
         const auto flight_collision = HeadlessCollision::Load(std::move(flight_level),
             [&](const std::string &name) { return vehicles_archive.Find(name); }, vehicles_archive.Find("vehicles.dep"));
+        Check(flight_collision.Level().Vehicles().front().SquishVelocity == 1.5f,
+            "The default impact speed changed for a saved vehicle without the field");
         Check_Vehicle_Transport(flight_collision, charge_join_data);
         auto authored_flight_level = HeadlessLevel::Load(vehicles_archive.Find("vehicles.lsd").value(),
             traffic_archive.Find("authored.ldd").value(), core.Find("objects.ddb").value(), std::nullopt);

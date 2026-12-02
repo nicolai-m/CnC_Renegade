@@ -333,17 +333,17 @@ void HeadlessSimulation::Deactivate_Vehicle(std::size_t index)
 }
 
 CastResultStruct HeadlessSimulation::Sweep_Actors(const OBBoxClass &box, const Vector3 &move,
-    std::optional<std::size_t> driver_vehicle, std::optional<std::size_t> *hit_vehicle) const
+    std::optional<std::size_t> driver_vehicle, ActorHit *actor) const
 {
     CastResultStruct contact;
-    if (hit_vehicle) {
-        hit_vehicle->reset();
+    if (actor) {
+        *actor = {};
     }
     const auto &definitions = Collision.get().Level().Vehicles();
     for (std::size_t index = 0; index < Vehicles.size(); ++index) {
         if (index != driver_vehicle && definitions[index].UsesVehiclePhysics && Vehicles[index].Active) {
-            if (CollisionMath::Collide(box, move, Vehicle_Bounds(index), Still, &contact) && hit_vehicle) {
-                *hit_vehicle = index;
+            if (CollisionMath::Collide(box, move, Vehicle_Bounds(index), Still, &contact) && actor) {
+                *actor = {index, 0};
             }
             if (contact.StartBad) {
                 return contact;
@@ -353,9 +353,8 @@ CastResultStruct HeadlessSimulation::Sweep_Actors(const OBBoxClass &box, const V
     if (driver_vehicle) {
         for (const auto &[id, soldier] : Soldiers) {
             if (soldier.Solid && !soldier.Seated) {
-                if (CollisionMath::Collide(box, move, Soldier_Bounds(soldier.State.Position), Still, &contact) &&
-                    hit_vehicle) {
-                    hit_vehicle->reset();
+                if (CollisionMath::Collide(box, move, Soldier_Bounds(soldier.State.Position), Still, &contact) && actor) {
+                    *actor = {std::nullopt, id};
                 }
                 if (contact.StartBad) {
                     break;
@@ -367,14 +366,45 @@ CastResultStruct HeadlessSimulation::Sweep_Actors(const OBBoxClass &box, const V
 }
 
 CastResultStruct HeadlessSimulation::Sweep_Solid(const OBBoxClass &box, const Vector3 &move, unsigned mask,
-    std::optional<std::size_t> driver_vehicle) const
+    std::optional<std::size_t> driver_vehicle, ActorHit *actor) const
 {
-    auto contact = Sweep_Actors(box, move, driver_vehicle);
+    auto contact = Sweep_Actors(box, move, driver_vehicle, actor);
+    if (mask == 0 || contact.StartBad) {
+        return contact;
+    }
     if (const auto surface = Collision.get().Sweep_Box(box, move, mask);
-        surface && !contact.StartBad && (surface->StartsInside || surface->Fraction <= contact.Fraction)) {
+        surface && (surface->StartsInside || surface->Fraction <= contact.Fraction)) {
         contact.StartBad = surface->StartsInside;
         contact.Fraction = surface->Fraction;
         contact.Normal = surface->Normal;
+        if (actor) {
+            *actor = {};
+        }
+    }
+    return contact;
+}
+
+bool HeadlessSimulation::Hit_Soldier(std::size_t vehicle, int soldier, const Vector3 &velocity,
+    const VehicleContactHandler &on_vehicle_contact)
+{
+    auto &target = Soldiers.at(soldier);
+    const auto toward = target.State.Position - Vehicles[vehicle].State.Transform.Get_Translation();
+    const float minimum = Collision.get().Level().Vehicles()[vehicle].SquishVelocity;
+    if (!on_vehicle_contact || !target.Solid || velocity.Length() <= minimum ||
+        Vector3::Dot_Product(velocity, toward) <= 0) {
+        return false;
+    }
+    on_vehicle_contact(vehicle, soldier);
+    return !target.Solid;
+}
+
+CastResultStruct HeadlessSimulation::Sweep_Moving_Vehicle(const OBBoxClass &box, const Vector3 &move, std::size_t index,
+    const Vector3 &velocity, unsigned mask, const VehicleContactHandler &on_vehicle_contact, ActorHit &actor)
+{
+    auto contact = Sweep_Solid(box, move, mask, index, &actor);
+    // A fatal hit removes the soldier from collision. Check the rest of the sweep for further blockers.
+    while (actor.Soldier != 0 && !contact.StartBad && Hit_Soldier(index, actor.Soldier, velocity, on_vehicle_contact)) {
+        contact = Sweep_Solid(box, move, mask, index, &actor);
     }
     return contact;
 }
@@ -447,7 +477,8 @@ std::optional<Matrix3D> HeadlessSimulation::Find_Vehicle_Ground(std::size_t inde
     return pose;
 }
 
-void HeadlessSimulation::Tick_Aircraft(std::size_t index, VehicleActor &actor)
+void HeadlessSimulation::Tick_Aircraft(std::size_t index, VehicleActor &actor,
+    const VehicleContactHandler &on_vehicle_contact)
 {
     auto &aircraft = actor.State;
     const bool piloted = aircraft.Driver() != 0;
@@ -536,7 +567,8 @@ void HeadlessSimulation::Tick_Aircraft(std::size_t index, VehicleActor &actor)
             }
         }
         motion = limited;
-        const auto hit = Sweep_Solid(hull, motion, VehicleMask, index);
+        ActorHit contacted;
+        const auto hit = Sweep_Moving_Vehicle(hull, motion, index, velocity, VehicleMask, on_vehicle_contact, contacted);
         if (hit.StartBad) {
             velocity.Set(0, 0, 0);
             break;
@@ -837,13 +869,14 @@ void HeadlessSimulation::Resolve_Ground_Impacts(const std::vector<GroundImpact> 
     }
 }
 
-void HeadlessSimulation::Tick_Vehicle(std::size_t index, VehicleActor &actor, std::vector<GroundImpact> &impacts)
+void HeadlessSimulation::Tick_Vehicle(std::size_t index, VehicleActor &actor, std::vector<GroundImpact> &impacts,
+    const VehicleContactHandler &on_vehicle_contact)
 {
     auto &vehicle = actor.State;
     const auto &collision = Collision.get();
     const auto &definition = collision.Level().Vehicles()[index];
     if (definition.Aircraft) {
-        Tick_Aircraft(index, actor);
+        Tick_Aircraft(index, actor, on_vehicle_contact);
         return;
     }
     const auto previous_velocity = vehicle.Velocity;
@@ -920,16 +953,18 @@ void HeadlessSimulation::Tick_Vehicle(std::size_t index, VehicleActor &actor, st
             }
         }
         // The terrain step must never lift the chassis over a soldier or another vehicle.
-        std::optional<std::size_t> other;
-        const auto contact = Sweep_Actors(chassis, travel, index, &other);
+        ActorHit contacted;
+        const auto contact = Sweep_Moving_Vehicle(chassis, travel, index, drive.Velocity.value_or(travel / TickSeconds),
+            0, on_vehicle_contact, contacted);
         if (contact.StartBad || contact.Fraction < 1.0f) {
             Vector3 normal(contact.Normal.X, contact.Normal.Y, 0);
-            if (!contact.StartBad && drive.Velocity && other && Can_Transfer_Ground_Impact(*other) &&
+            if (!contact.StartBad && drive.Velocity && contacted.Vehicle && Can_Transfer_Ground_Impact(*contacted.Vehicle) &&
                 normal.Length2() > MinMove) {
                 normal.Normalize();
                 auto at_contact = chassis;
                 at_contact.Center += contact.Fraction * travel;
-                impact = GroundImpact{index, *other, normal, Ground_Contact_Center(at_contact, Vehicle_Bounds(*other), normal)};
+                impact = GroundImpact{index, *contacted.Vehicle, normal,
+                    Ground_Contact_Center(at_contact, Vehicle_Bounds(*contacted.Vehicle), normal)};
             }
             travel *= Travel_Fraction(travel, contact.Fraction, contact.Normal, VehicleClearance);
             actor.Speed = 0;
@@ -950,7 +985,8 @@ void HeadlessSimulation::Tick_Vehicle(std::size_t index, VehicleActor &actor, st
     const auto next_pose = suspended ?
         Step_Ground_Suspension(index, actor, *ground, raised_origin.Z, previous_velocity, yaw_rate) : *ground;
     const auto motion = next_pose.Get_Translation() - origin;
-    const auto contact = Sweep_Actors(chassis, motion, index);
+    ActorHit contacted;
+    const auto contact = Sweep_Moving_Vehicle(chassis, motion, index, motion / TickSeconds, 0, on_vehicle_contact, contacted);
     if (contact.StartBad || contact.Fraction < 1.0f) {
         actor.Speed = 0;
         actor.YawRate = 0;
@@ -978,7 +1014,7 @@ void HeadlessSimulation::Tick_Vehicle(std::size_t index, VehicleActor &actor, st
     }
 }
 
-void HeadlessSimulation::Advance(Clock::duration elapsed)
+void HeadlessSimulation::Advance(Clock::duration elapsed, const VehicleContactHandler &on_vehicle_contact)
 {
     if (elapsed <= Clock::duration::zero()) {
         return;
@@ -986,7 +1022,7 @@ void HeadlessSimulation::Advance(Clock::duration elapsed)
     // Bound catch-up after a stalled server frame and preserve sub-tick time.
     TimeAccumulated += std::min(elapsed, std::chrono::duration_cast<Clock::duration>(MaxCatchUp));
     while (TimeAccumulated >= TickInterval) {
-        Tick();
+        Tick(on_vehicle_contact);
         TimeAccumulated -= TickInterval;
     }
 }
@@ -1000,11 +1036,18 @@ std::optional<Vector3> HeadlessSimulation::Find_Stand_Position(const Vector3 &po
     return position - Vector3(0, 0, std::max(0.0f, drop * hit->Fraction - ContactClearance));
 }
 
-void HeadlessSimulation::Slide_Soldier(Soldier &soldier, Vector3 move) const
+void HeadlessSimulation::Slide_Soldier(int id, Soldier &soldier, Vector3 move,
+    const VehicleContactHandler &on_vehicle_contact)
 {
     for (int contact = 0; contact < MaxSlideContacts && move.Length2() > MinMove * MinMove; ++contact) {
-        const auto hit = Sweep_Solid(Oriented(Soldier_Bounds(soldier.Position)), move, COLLISION_TYPE_PHYSICAL);
+        ActorHit contacted;
+        const auto hit = Sweep_Solid(Oriented(Soldier_Bounds(soldier.Position)), move, COLLISION_TYPE_PHYSICAL,
+            std::nullopt, &contacted);
         if (hit.StartBad) {
+            return;
+        }
+        if (contacted.Vehicle && Hit_Soldier(*contacted.Vehicle, id, Vehicles[*contacted.Vehicle].State.Velocity,
+            on_vehicle_contact)) {
             return;
         }
         if (hit.Fraction >= 1.0f) {
@@ -1023,13 +1066,13 @@ void HeadlessSimulation::Slide_Soldier(Soldier &soldier, Vector3 move) const
     }
 }
 
-void HeadlessSimulation::Tick()
+void HeadlessSimulation::Tick(const VehicleContactHandler &on_vehicle_contact)
 {
     std::vector<GroundImpact> impacts;
     for (std::size_t index = 0; index < Vehicles.size(); ++index) {
         if (Vehicles[index].Active) {
             auto &vehicle = Vehicles[index];
-            Tick_Vehicle(index, vehicle, impacts);
+            Tick_Vehicle(index, vehicle, impacts, on_vehicle_contact);
             const auto &offsets = Collision.get().Vehicle_Weapon_Mount(index).Seats;
             for (std::size_t seat = 0; seat < vehicle.State.Seats.size(); ++seat) {
                 const int occupant = vehicle.State.Seats[seat];
@@ -1057,7 +1100,8 @@ void HeadlessSimulation::Tick()
         const float vertical_move = jump ? TickSeconds * movement.JumpSpeed :
             TickSeconds * (actor.VerticalSpeed - (soldier.Grounded ? 1.0f : 0.5f) * gravity * TickSeconds);
         actor.VerticalSpeed = jump ? movement.JumpSpeed : actor.VerticalSpeed - gravity * TickSeconds;
-        Slide_Soldier(soldier, Vector3(TickSeconds * horizontal.X, TickSeconds * horizontal.Y, vertical_move));
+        Slide_Soldier(entry.first, soldier, Vector3(TickSeconds * horizontal.X, TickSeconds * horizontal.Y, vertical_move),
+            on_vehicle_contact);
 
         soldier.Grounded = false;
         if (actor.VerticalSpeed <= 0) {

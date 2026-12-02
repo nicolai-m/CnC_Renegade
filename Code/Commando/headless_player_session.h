@@ -261,6 +261,7 @@ private:
     std::optional<VehicleIntersection> Cast_Vehicles(const LineSegClass &ray, float limit,
         std::optional<std::size_t> ignored_vehicle = std::nullopt, const std::vector<int> &pierced_objects = {}) const;
     void Apply_Soldier_Damage(int player_id, Peer &peer, const Offense &attack, bool check_special_damage = true);
+    void Apply_Vehicle_Contact(std::size_t index, int player_id);
     void Start_Special_Damage(Peer &peer, const Offense &attack);
     void Advance_Special_Damage(double seconds);
     void Apply_Vehicle_Damage(std::size_t index, const Offense &attack);

@@ -1466,6 +1466,18 @@ void HeadlessPlayerSession::Apply_Soldier_Damage(int player_id, Peer &peer, cons
     }
 }
 
+void HeadlessPlayerSession::Apply_Vehicle_Contact(std::size_t index, int player_id)
+{
+    const auto &vehicle = Vehicles[index];
+    if (!Player_Types_Are_Enemies(vehicle.PlayerType, Simulation.Find_Soldier(player_id)->PlayerType)) {
+        return;
+    }
+    const int driver = Simulation.Vehicle_State(index).Driver();
+    const int owner = driver != 0 ? Peers.at(driver).SoldierObject : vehicle.ObjectId;
+    // SoldierGameObj::Collision_Occurred applies warhead 1 at 10000 damage and a scale of 10000.
+    Apply_Soldier_Damage(player_id, Peers.at(player_id), {owner, vehicle.PlayerType, 10000.0f * 10000.0f, 1});
+}
+
 void HeadlessPlayerSession::Start_Special_Damage(Peer &peer, const Offense &attack)
 {
     if (!SpecialDamageRules) {
@@ -1979,7 +1991,7 @@ void HeadlessPlayerSession::Advance(HeadlessSimulation::Clock::duration elapsed)
         }
     }
     Detonate_Destroyed_Vehicles();
-    Simulation.Advance(elapsed);
+    Simulation.Advance(elapsed, [this](std::size_t vehicle, int soldier) { Apply_Vehicle_Contact(vehicle, soldier); });
     Update_Vehicle_Charges();
     Publish_Buildings();
     PublishElapsed += std::min(elapsed, std::chrono::duration_cast<Duration>(PublishInterval));

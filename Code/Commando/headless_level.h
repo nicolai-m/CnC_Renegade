@@ -137,6 +137,7 @@ public:
         float DamagePoints = 0;
         float DeathPoints = 0;
         int KilledExplosion = 0;
+        float SquishVelocity = 1.5f;
         std::string Model;
         Matrix3D Transform{true};
         std::vector<OBBoxClass> Entrances;

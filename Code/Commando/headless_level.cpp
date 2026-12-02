@@ -135,6 +135,7 @@ struct VehicleDefinition {
     float SightRange = 0;
     float SightArc = 0;
     bool SightDownMuzzle = false;
+    float SquishVelocity = 1.5f;
     float Health = 0;
     float Shield = 0;
     int SkinSaveId = 0;
@@ -264,6 +265,8 @@ void Read_Vehicle_Definition(LevelReader &reader, int &definition_id, VehicleDef
                     vehicle.Seats = reader.Value<sint32>();
                 } else if (part == VehicleDefinitionVariables && field == 27) {
                     vehicle.SightDownMuzzle = reader.Value<uint8>() != 0;
+                } else if (part == VehicleDefinitionVariables && field == 29) {
+                    vehicle.SquishVelocity = reader.Value<float>();
                 } else if (part == PhysicalOrSmartDefinitionVariables && field == 20) {
                     vehicle.KilledExplosion = reader.Value<sint32>();
                 } else if (part == PhysicalOrSmartDefinitionVariables && field == 9) {
@@ -359,7 +362,8 @@ void Load_Map_Definitions(const GameDataFile &data, MapDefinitions &definitions)
                     VehicleDefinition vehicle;
                     reader.In_Chunk(FactoryData, [&] { Read_Vehicle_Definition(reader, definition_id, vehicle); });
                     reader.Require(definition_id > 0 && vehicle.Kind >= VehicleDefinition::Car &&
-                        vehicle.Kind <= VehicleDefinition::Turret && vehicle.Seats >= 0 && vehicle.Seats <= 32,
+                        vehicle.Kind <= VehicleDefinition::Turret && vehicle.Seats >= 0 && vehicle.Seats <= 32 &&
+                        std::isfinite(vehicle.SquishVelocity),
                         "Invalid vehicle definition");
                     definitions.Vehicles[definition_id] = std::move(vehicle);
                     return;
@@ -893,6 +897,7 @@ void HeadlessLevel::Load_Dynamic(const GameDataFile &data, const GameDataFile &d
             vehicle.Transform = part->second.Transform;
             vehicle.Seats = definition->second.Seats;
             vehicle.KilledExplosion = definition->second.KilledExplosion;
+            vehicle.SquishVelocity = definition->second.SquishVelocity;
             vehicle.WeaponTurn = definition->second.WeaponTurn;
             vehicle.WeaponTilt = definition->second.WeaponTilt;
             const auto valid_axis = [](const VehicleWeaponAxis &axis) {

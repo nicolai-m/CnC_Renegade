@@ -183,10 +183,14 @@ at an original entry zone to take the first free seat. Allies can share a
 vehicle up to the preset capacity. The driver seat controls movement and
 can be refilled while passengers stay aboard. The server processes
 acceleration, reverse and steering from the original controls at 50 Hz.
-Vehicles follow the ground and stop at static obstacles and standing soldiers.
-Infantry can walk around vehicle hulls. The server uses the
+Vehicles follow the ground and sweep against static obstacles and standing
+soldiers. Infantry can walk around vehicle hulls. The server uses the
 collision boxes from the W3D vehicle models and the infantry collision box
-for those contacts. On occupied ground vehicles, the original W3D wheel and
+for those contacts. A vehicle moving toward an enemy soldier applies the
+original collision damage when its speed exceeds the saved vehicle preset's
+threshold. The server uses the original armor rules and credits the driver
+for a kill. Teammates are protected even when friendly fire is enabled.
+On occupied ground vehicles, the original W3D wheel and
 track pivots probe the surface along their spring axes. The saved physics
 preset supplies the spring travel, stiffness, damping, mass and gravity scale.
 Suspension moves and tilts the chassis within its collision limits. The ground
@@ -279,8 +283,8 @@ the hull first and then the shield, even when `CanRepairBuildings=no`. At
 zero hull health the server ejects the occupants near the wreck, sends the
 original explosion, and removes the vehicle and its collision box.
 
-Aircraft contacts use W3D hull sweeps. Impact damage and collision impulses
-involving aircraft or infantry still need to be ported.
+Aircraft contacts use W3D hull sweeps. Physical pushing of surviving infantry
+and rigid-body impulses involving aircraft still need to be ported.
 
 `TimeLimitMinutes` starts counting down when the server starts the loaded map.
 Clients receive the remaining round time when joining and after loading the
