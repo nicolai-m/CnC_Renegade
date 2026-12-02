@@ -2,6 +2,7 @@
 #ifndef HEADLESS_LEVEL_H
 #define HEADLESS_LEVEL_H
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -32,6 +33,14 @@ public:
 
     enum class BuildingDefense { Obelisk, AdvancedGuardTower };
     enum class BuildingWeapon { Obelisk, GuardGun, GuardMissile };
+
+    struct SoldierMovement {
+        float Speed = 4;
+        float JumpSpeed = 2;
+        float GravityScale = 1;
+        float WalkScale = 0.25f;
+        float CrouchScale = 0.25f;
+    };
 
     struct Building {
         std::uint32_t FactoryId = 0;
@@ -81,6 +90,20 @@ public:
         bool Fake = false;
     };
 
+    struct GroundDrive {
+        float EngineTorque = 0;
+        std::string TorqueTable;
+        std::array<float, 6> GearRatios{12.01f, 7.82f, 5.16f, 3.81f, 2.79f, 1};
+        int GearCount = 4;
+        float FinalDrive = 2.92f;
+        float ShiftUpRpm = 7000;
+        float ShiftDownRpm = 2000;
+        float SteeringLimit = 0.7853982f; // Radians.
+        float TrackTurnTorqueScale = 1;
+        float Drag = 0;
+        float TractionMultiplier = 2;
+    };
+
     struct StationaryDefense {
         float MinimumRange = 0;
         float MaximumRange = 300;
@@ -121,6 +144,7 @@ public:
         BuildingWeapon Role = BuildingWeapon::GuardGun;
         AircraftAttitude Attitude;
         std::optional<GroundSuspension> Suspension;
+        GroundDrive Drive;
     };
 
     struct StaticObject {

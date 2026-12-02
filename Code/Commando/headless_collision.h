@@ -60,6 +60,19 @@ public:
         Matrix3D Joint_Transform(Joint joint, const Matrix3D &pose, const Angles &angles) const;
     };
 
+    struct VehicleSpring {
+        Matrix3D Transform;
+        float Radius = 1;
+        bool Driven = false;
+        int Track = 0; // +1 for left, -1 for right.
+    };
+
+    struct TorqueKey {
+        float Output;
+        float AngularSpeed;
+        uint32 Extra;
+    };
+
     static HeadlessCollision Load(HeadlessLevel level, const FindAsset &find_asset,
         const std::optional<GameDataFile> &map_dependencies);
 
@@ -68,7 +81,8 @@ public:
     std::size_t Incomplete_Object_Count() const { return IncompleteObjects; }
     const OBBoxClass &Vehicle_Hull(std::size_t index) const { return VehicleHulls[index]; }
     const VehicleWeaponMount &Vehicle_Weapon_Mount(std::size_t index) const { return VehicleWeaponMounts[index]; }
-    const std::vector<Matrix3D> &Vehicle_Springs(std::size_t index) const { return VehicleSprings[index]; }
+    const std::vector<VehicleSpring> &Vehicle_Springs(std::size_t index) const { return VehicleSprings[index]; }
+    const std::vector<TorqueKey> &Vehicle_Torque_Curve(std::size_t index) const { return VehicleTorqueCurves[index]; }
 
     // Cast against static W3D geometry, using a mask from coltype.h.
     std::optional<RayHit> Cast_Ray(const Vector3 &start, const Vector3 &end, unsigned mask,
@@ -99,7 +113,8 @@ private:
     std::vector<std::optional<std::size_t>> BuildingOwners;
     std::vector<OBBoxClass> VehicleHulls;
     std::vector<VehicleWeaponMount> VehicleWeaponMounts;
-    std::vector<std::vector<Matrix3D>> VehicleSprings;
+    std::vector<std::vector<VehicleSpring>> VehicleSprings;
+    std::vector<std::vector<TorqueKey>> VehicleTorqueCurves;
     std::size_t ColliderCount = 0;
     std::size_t IncompleteObjects = 0;
 };

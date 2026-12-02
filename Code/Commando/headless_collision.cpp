@@ -599,21 +599,65 @@ struct HeadlessCollision::Loader {
         return fallback;
     }
 
-    std::vector<Matrix3D> Find_Vehicle_Springs(const std::string &name)
+    std::vector<VehicleSpring> Find_Vehicle_Springs(const std::string &name)
     {
-        std::vector<Matrix3D> springs;
+        std::vector<VehicleSpring> springs;
         const auto model = Models.find(name);
         const auto *bones = model == Models.end() ? nullptr : Find_Hierarchy(model->second.Hierarchy);
         if (bones) {
             for (std::size_t i = 1; i < bones->Pivots.size(); ++i) {
                 const auto &pivot = bones->Pivots[i];
                 // WheelP is the spring origin and an F flag after the wheel number means a visual wheel.
-                if (pivot.compare(0, 6, "wheelp") == 0 && pivot.find('f', 8) == std::string::npos) {
-                    springs.push_back(bones->Pose[i]);
+                if (pivot.size() < 8 || pivot.compare(0, 6, "wheelp") != 0 || pivot.find('f', 8) != std::string::npos) {
+                    continue;
                 }
+                VehicleSpring spring{bones->Pose[i]};
+                const auto center = "wheelc" + pivot.substr(6, 2);
+                const auto found = std::find_if(bones->Pivots.begin(), bones->Pivots.end(),
+                    [&](const std::string &candidate) { return candidate.compare(0, center.size(), center) == 0; });
+                if (found != bones->Pivots.end()) {
+                    const auto offset = bones->Pose[found - bones->Pivots.begin()].Get_Translation() -
+                        spring.Transform.Get_Translation();
+                    spring.Radius = std::max(0.01f, offset.Length());
+                }
+                spring.Driven = pivot.find('e', 8) != std::string::npos;
+                spring.Track = (pivot.find('l', 8) != std::string::npos) - (pivot.find('r', 8) != std::string::npos);
+                springs.push_back(spring);
             }
         }
         return springs;
+    }
+
+    std::vector<TorqueKey> Find_Torque_Curve(const std::string &name) const
+    {
+        if (name.empty()) {
+            return {};
+        }
+        const auto asset = Find(Fold_Name(name.substr(name.find_last_of("/\\") + 1)));
+        if (!asset) {
+            return {}; // MotorVehicleClass uses DefaultTable when the authored table is missing.
+        }
+        ChunkReader reader(*asset);
+        std::vector<TorqueKey> keys;
+        reader.In_Chunk(03071200, [&] { // Lookup table containing LinearCurve1DClass.
+            reader.In_Chunk(0x80002, [&] {
+                reader.In_Chunk(0x100101, [&] {
+                    reader.In_Chunk(0x20729, [&] {
+                        reader.In_Chunk(0x20729, [&] {
+                            reader.In_Chunk(0x20656, [&] { keys = reader.Array<TorqueKey>(); });
+                        });
+                    });
+                });
+            });
+        });
+        float previous = -std::numeric_limits<float>::infinity();
+        for (const auto &key : keys) {
+            reader.Require(std::isfinite(key.Output) && key.Output >= 0 && std::isfinite(key.AngularSpeed) &&
+                key.AngularSpeed > previous, "Invalid engine torque lookup key");
+            previous = key.AngularSpeed;
+        }
+        reader.Require(!keys.empty(), "Empty engine torque lookup table");
+        return keys;
     }
 
     VehicleWeaponMount Find_Weapon_Mount(const std::string &name, int seats)
@@ -774,12 +818,14 @@ HeadlessCollision HeadlessCollision::Load(HeadlessLevel level, const FindAsset &
     collision.VehicleHulls.reserve(vehicles.size());
     collision.VehicleWeaponMounts.reserve(vehicles.size());
     collision.VehicleSprings.reserve(vehicles.size());
+    collision.VehicleTorqueCurves.reserve(vehicles.size());
     for (const auto &vehicle : vehicles) {
         const auto name = Fold_Name(vehicle.Model);
         collision.VehicleHulls.push_back(loader.Find_Vehicle_Hull(name, !vehicle.UsesVehiclePhysics));
         collision.VehicleWeaponMounts.push_back(loader.Find_Weapon_Mount(name, vehicle.Seats));
         collision.VehicleSprings.push_back(vehicle.Suspension ? loader.Find_Vehicle_Springs(name) :
-            std::vector<Matrix3D>{});
+            std::vector<VehicleSpring>{});
+        collision.VehicleTorqueCurves.push_back(loader.Find_Torque_Curve(vehicle.Drive.TorqueTable));
     }
     return collision;
 }

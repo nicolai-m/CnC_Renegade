@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <utility>
 
 #include "aabox.h"
 #include "colmath.h"
@@ -14,8 +15,8 @@ namespace {
 
 constexpr auto MaxCatchUp = HeadlessSimulation::TickInterval * 5;
 constexpr float TickSeconds = std::chrono::duration<float>(HeadlessSimulation::TickInterval).count();
-constexpr float MoveSpeed = 4.0f;
 constexpr float Gravity = 9.8f;
+constexpr float AirMoveScale = 0.1f; // HumanPhysClass::Ballistic_Move.
 constexpr float SpawnDrop = 5.0f;
 constexpr float GroundProbeDistance = 0.10f;
 constexpr float WalkableNormalZ = 0.70710678f; // 45 degrees, the default in Phys3Class.
@@ -36,6 +37,9 @@ constexpr float VehicleBraking = 12.0f;
 constexpr float WheeledTurnRate = 1.65f;
 constexpr float TrackedTurnRate = 1.35f;
 constexpr float FullSteeringSpeed = 4.0f;
+constexpr float ReverseBrakeSpeed = 1.5f; // MotorVehicleClass.
+constexpr float GearShiftDelay = 1.0f;
+constexpr float RpmToRadians = WWMATH_PI / 30;
 constexpr float FlightSpeed = 22.0f;
 constexpr float FlightClimbSpeed = 7.0f;
 constexpr float FlightAcceleration = 15.0f;
@@ -94,6 +98,25 @@ float Step_Aircraft_Tilt(const HeadlessLevel::AircraftAttitude::Axis &axis, floa
     return (rate + gain_step * (target - angle)) / (1 + TickSeconds * (axis.Damping + gain_step));
 }
 
+float Engine_Torque_Fraction(const std::vector<HeadlessCollision::TorqueKey> &curve, float angular_speed)
+{
+    if (curve.empty()) {
+        return 0.5f; // LookupTableMgrClass::DefaultTable.
+    }
+    const auto next = std::upper_bound(curve.begin(), curve.end(), angular_speed,
+        [](float speed, const auto &key) { return speed < key.AngularSpeed; });
+    if (next == curve.begin()) {
+        return next->Output;
+    }
+    if (next == curve.end()) {
+        return curve.back().Output;
+    }
+    const auto previous = next - 1;
+    const float fraction = (angular_speed - previous->AngularSpeed) /
+        (next->AngularSpeed - previous->AngularSpeed);
+    return previous->Output + fraction * (next->Output - previous->Output);
+}
+
 Vector2 Vehicle_Tilt(const Matrix3D &pose)
 {
     const auto nose = pose.Get_X_Vector();
@@ -128,7 +151,7 @@ HeadlessSimulation::HeadlessSimulation(const HeadlessCollision &collision) : Col
     }
 }
 
-bool HeadlessSimulation::Spawn_Soldier(int player_id, int player_type)
+bool HeadlessSimulation::Spawn_Soldier(int player_id, int player_type, const HeadlessLevel::SoldierMovement &movement)
 {
     if (player_id <= 0 || (player_type != PLAYERTYPE_GDI && player_type != PLAYERTYPE_NOD) ||
         Soldiers.find(player_id) != Soldiers.end()) {
@@ -143,7 +166,7 @@ bool HeadlessSimulation::Spawn_Soldier(int player_id, int player_type)
             position && !Sweep_Actors(Oriented(Soldier_Bounds(*position)), Still).StartBad) {
             const auto forward = spawner.Transform.Get_X_Vector();
             Soldiers.emplace(player_id, Actor{Soldier{player_type, spawner.Id, *position, Vector3(0, 0, 0),
-                std::atan2(forward.Y, forward.X), true}});
+                std::atan2(forward.Y, forward.X), true}, movement});
             return true;
         }
     }
@@ -161,18 +184,25 @@ const HeadlessSimulation::Soldier *HeadlessSimulation::Find_Soldier(int player_i
     return found == Soldiers.end() ? nullptr : &found->second.State;
 }
 
-bool HeadlessSimulation::Set_Move_Input(int player_id, const Vector2 &direction)
+bool HeadlessSimulation::Set_Move_Input(int player_id, const Vector2 &direction, SoldierPace pace, bool jump)
 {
     const auto found = Soldiers.find(player_id);
     if (found == Soldiers.end() || !std::isfinite(direction.X) || !std::isfinite(direction.Y) ||
         std::abs(direction.X) > 1.0f || std::abs(direction.Y) > 1.0f) {
         return false;
     }
-    auto &input = found->second.MoveInput;
+    auto &actor = found->second;
+    auto &input = actor.MoveInput;
     input = direction;
     if (input.Length2() > 1.0f) {
         input.Normalize();
     }
+    if (pace == SoldierPace::Crouch) {
+        input *= actor.Movement.CrouchScale;
+    } else if (pace == SoldierPace::Walk) {
+        input *= actor.Movement.WalkScale;
+    }
+    actor.JumpRequested |= jump && actor.State.Grounded && !actor.Seated;
     return true;
 }
 
@@ -180,6 +210,9 @@ void HeadlessSimulation::Set_Soldier_Solid(int player_id, bool solid)
 {
     if (const auto found = Soldiers.find(player_id); found != Soldiers.end()) {
         found->second.Solid = solid;
+        if (!solid) {
+            found->second.JumpRequested = false;
+        }
     }
 }
 
@@ -195,6 +228,8 @@ void HeadlessSimulation::Set_Vehicle_Seat(std::size_t index, std::size_t seat, i
     soldier.State.Grounded = !seated && grounded_exit;
     soldier.MoveInput.Set(0, 0);
     soldier.VerticalSpeed = 0;
+    soldier.JumpRequested = false;
+    soldier.Jumping = false;
     soldier.Seated = seated;
     vehicle.State.Seats[seat] = player_id;
     if (seat != 0) {
@@ -207,12 +242,15 @@ void HeadlessSimulation::Set_Vehicle_Seat(std::size_t index, std::size_t seat, i
     vehicle.TiltRates.Set(0, 0);
     vehicle.State.Falling = vehicle.Active && !seated && Collision.get().Level().Vehicles()[index].Aircraft;
     vehicle.Speed = 0;
+    vehicle.Gear = 0;
+    vehicle.ShiftRemaining = 0;
 }
 
 void HeadlessSimulation::Set_Vehicle_Input(std::size_t index, const Vector3 &input, float turn)
 {
     auto &control = Vehicles[index].State;
-    control.Input = Collision.get().Level().Vehicles()[index].Aircraft ? input : Vector3(input.X, 0, 0);
+    const auto &definition = Collision.get().Level().Vehicles()[index];
+    control.Input = definition.Aircraft ? input : Vector3(input.X, definition.Tracked ? input.Y : 0, 0);
     control.Steering = turn;
 }
 
@@ -461,7 +499,7 @@ Matrix3D HeadlessSimulation::Step_Ground_Suspension(std::size_t index, VehicleAc
     Vector3 torque(0, 0, 0); // Torque divided by mass.
     const float limit = MaxSuspensionAcceleration / static_cast<float>(springs.size());
     for (const auto &spring : springs) {
-        const auto world_spring = pose * spring;
+        const auto world_spring = pose * spring.Transform;
         const auto anchor = world_spring.Get_Translation();
         const auto axis = world_spring.Get_Z_Vector();
         // Include contacts at full compression, where the model pivot can lie on the surface.
@@ -475,7 +513,7 @@ Matrix3D HeadlessSimulation::Step_Ground_Suspension(std::size_t index, VehicleAc
             static_cast<double>(settings.Damping) * Vector3::Dot_Product(point_velocity, axis);
         const auto acceleration = static_cast<float>(std::clamp(force / settings.Mass,
             -static_cast<double>(limit), static_cast<double>(limit))) * contact->Normal;
-        auto lever = spring.Get_Translation();
+        auto lever = spring.Transform.Get_Translation();
         lever.Z = -settings.MomentArm;
         Matrix3D::Rotate_Vector(pose, lever, &lever);
         torque += Vector3::Cross_Product(lever, acceleration);
@@ -510,6 +548,107 @@ Matrix3D HeadlessSimulation::Step_Ground_Suspension(std::size_t index, VehicleAc
     return pose;
 }
 
+float HeadlessSimulation::Step_Ground_Drive(std::size_t index, VehicleActor &actor)
+{
+    const auto &collision = Collision.get();
+    const auto &vehicle = collision.Level().Vehicles()[index];
+    const auto &drive = vehicle.Drive;
+    const auto &springs = collision.Vehicle_Springs(index);
+    const float throttle = actor.State.Input.X;
+    const float strafe = vehicle.Tracked ? actor.State.Input.Y : 0;
+    const float steering = std::abs(strafe) >= std::abs(actor.State.Steering) ? strafe : actor.State.Steering;
+    if (springs.empty() || drive.EngineTorque == 0) {
+        const float target = throttle * (throttle < 0 ? ReverseSpeed :
+            vehicle.Tracked ? TrackedVehicleSpeed : GroundVehicleSpeed);
+        const bool braking = std::abs(target) < std::abs(actor.Speed) || actor.Speed * target < 0;
+        const float step = (braking ? VehicleBraking : VehicleAcceleration) * TickSeconds;
+        actor.Speed += std::clamp(target - actor.Speed, -step, step);
+        const float scale = std::clamp(actor.Speed / FullSteeringSpeed, -1.0f, 1.0f);
+        return steering * (vehicle.Tracked ? TrackedTurnRate : scale * WheeledTurnRate);
+    }
+
+    const float speed = actor.Speed;
+    const float mass = vehicle.Suspension->Mass;
+    // Distribute the static weight across the model's real wheels. Hull sweeps still resolve impacts.
+    const float load = mass * Gravity * vehicle.Suspension->GravityScale * drive.TractionMultiplier / springs.size();
+    const auto drag = [&](float velocity) {
+        return std::copysign(drive.Drag * velocity * velocity, velocity);
+    };
+    if (vehicle.Tracked) {
+        const auto extent = collision.Vehicle_Hull(index).Extent;
+        const float inertia = mass * std::max(0.01f, (extent.X * extent.X + extent.Y * extent.Y) / 3);
+        const float yaw_rate = actor.State.AngularVelocity.Z;
+        const float turn_scale = 1 - std::abs(steering) * (1 - drive.TrackTurnTorqueScale);
+        const float torque = drive.EngineTorque * turn_scale;
+        float force = -drag(speed);
+        float yaw_torque = 0;
+        for (const auto &spring : springs) {
+            const auto wheel = spring.Transform.Get_Translation();
+            const float axle_torque = spring.Track == 0 ? 0 : (throttle - spring.Track * steering) * torque;
+            const float tractive = axle_torque / spring.Radius - load * (speed - yaw_rate * wheel.Y) / 5;
+            Vector2 grip(tractive, -load * yaw_rate * wheel.X / 5);
+            const float limit = 0.9f * load;
+            if (grip.Length2() > limit * limit) {
+                grip *= limit / grip.Length();
+            }
+            force += grip.X;
+            yaw_torque += wheel.X * grip.Y - wheel.Y * grip.X;
+        }
+        actor.Speed += TickSeconds * force / mass;
+        return std::clamp(yaw_rate + TickSeconds * yaw_torque / inertia, -MaxGroundTiltRate, MaxGroundTiltRate);
+    }
+
+    float axle_speed = 0;
+    unsigned driven_wheels = 0;
+    float front = springs.front().Transform.Get_Translation().X;
+    float rear = front;
+    for (const auto &spring : springs) {
+        if (spring.Driven) {
+            axle_speed += speed / spring.Radius;
+            ++driven_wheels;
+        }
+        const float position = spring.Transform.Get_Translation().X;
+        front = std::max(front, position);
+        rear = std::min(rear, position);
+    }
+    if (driven_wheels != 0) {
+        axle_speed /= driven_wheels;
+    }
+    auto ratio = drive.GearRatios[actor.Gear] * drive.FinalDrive;
+    const float engine_speed = ratio * axle_speed;
+    if (actor.ShiftRemaining > 0) {
+        actor.ShiftRemaining -= TickSeconds;
+    } else if (engine_speed > drive.ShiftUpRpm * RpmToRadians && actor.Gear + 1 < std::size_t(drive.GearCount)) {
+        ++actor.Gear;
+        actor.ShiftRemaining = GearShiftDelay;
+    } else if (engine_speed < drive.ShiftDownRpm * RpmToRadians && actor.Gear > 0) {
+        --actor.Gear;
+        actor.ShiftRemaining = GearShiftDelay;
+    }
+    ratio = drive.GearRatios[actor.Gear] * drive.FinalDrive;
+    const bool braking = speed * throttle < 0 && std::abs(speed) > ReverseBrakeSpeed;
+    const float torque = braking || driven_wheels == 0 ? 0 : throttle * drive.EngineTorque * ratio *
+        Engine_Torque_Fraction(collision.Vehicle_Torque_Curve(index), std::abs(ratio * axle_speed)) / driven_wheels;
+    const float brake_gain = springs.size() < 4 ? 1.0f / 3 : 1.0f / 7.5f;
+    const float friction = braking ? 1.0f : 0.001f;
+    const float penalty = load * std::clamp(-brake_gain * speed, -friction, friction);
+    float force = -drag(speed) + penalty * (springs.size() - driven_wheels);
+    for (const auto &spring : springs) {
+        if (spring.Driven) {
+            force += std::clamp(torque / spring.Radius + penalty, -load, load);
+        }
+    }
+    actor.Speed += TickSeconds * force / mass;
+    if ((braking || throttle == 0) && actor.Speed * speed <= 0) {
+        actor.Speed = 0;
+    }
+    // The wheelbase converts tire angle into the chassis curvature on a firm surface.
+    const float angle = std::clamp(steering * drive.SteeringLimit, -1.55f, 1.55f);
+    const float lateral_limit = Gravity * vehicle.Suspension->GravityScale * drive.TractionMultiplier /
+        std::max(1.0f, std::abs(actor.Speed));
+    return std::clamp(actor.Speed * std::tan(angle) / std::max(0.1f, front - rear), -lateral_limit, lateral_limit);
+}
+
 void HeadlessSimulation::Tick_Vehicle(std::size_t index, VehicleActor &actor)
 {
     auto &vehicle = actor.State;
@@ -522,12 +661,12 @@ void HeadlessSimulation::Tick_Vehicle(std::size_t index, VehicleActor &actor)
     const auto previous_velocity = vehicle.Velocity;
     const bool suspended = !collision.Vehicle_Springs(index).empty();
     vehicle.Velocity.Set(0, 0, 0);
-    vehicle.AngularVelocity.Set(0, 0, 0);
-    if (vehicle.Driver() == 0 || (!suspended && vehicle.Input.X == 0 && vehicle.Steering == 0 && actor.Speed == 0)) {
+    if (vehicle.Driver() == 0 || (!suspended && vehicle.Input.X == 0 && vehicle.Input.Y == 0 &&
+        vehicle.Steering == 0 && actor.Speed == 0)) {
+        vehicle.AngularVelocity.Set(0, 0, 0);
         return;
     }
 
-    const bool tracked = definition.Tracked;
     const float drop = suspended ? VehicleGroundDrop + definition.Suspension->Travel : VehicleGroundDrop;
     if (!actor.Settled) {
         auto ground = Find_Vehicle_Ground(index, vehicle.Transform, drop);
@@ -548,13 +687,8 @@ void HeadlessSimulation::Tick_Vehicle(std::size_t index, VehicleActor &actor)
     }
 
     const auto origin = vehicle.Transform.Get_Translation();
-    const float throttle = vehicle.Input.X;
-    const float target_speed = throttle * (throttle < 0 ? ReverseSpeed : tracked ? TrackedVehicleSpeed : GroundVehicleSpeed);
-    const bool braking = std::abs(target_speed) < std::abs(actor.Speed) || actor.Speed * target_speed < 0;
-    const float speed_step = (braking ? VehicleBraking : VehicleAcceleration) * TickSeconds;
-    actor.Speed += std::clamp(target_speed - actor.Speed, -speed_step, speed_step);
-    const float steering_scale = tracked ? 1.0f : std::clamp(actor.Speed / FullSteeringSpeed, -1.0f, 1.0f);
-    float turn = vehicle.Steering * steering_scale * (tracked ? TrackedTurnRate : WheeledTurnRate) * TickSeconds;
+    float turn = Step_Ground_Drive(index, actor) * TickSeconds;
+    vehicle.AngularVelocity.Set(0, 0, 0);
 
     const Vector3 lift(0, 0, VehicleStepHeight);
     const auto ceiling = collision.Sweep_Box(Vehicle_Box(index, vehicle.Transform), lift, VehicleMask);
@@ -679,17 +813,39 @@ void HeadlessSimulation::Tick()
         }
         auto &soldier = actor.State;
         const auto previous_position = soldier.Position;
-        actor.VerticalSpeed -= Gravity * TickSeconds;
-        const Vector3 velocity(actor.MoveInput.X * MoveSpeed, actor.MoveInput.Y * MoveSpeed, actor.VerticalSpeed);
-        Slide_Soldier(soldier, TickSeconds * velocity);
+        const auto &movement = actor.Movement;
+        const bool jump = std::exchange(actor.JumpRequested, false) && soldier.Grounded && movement.JumpSpeed > 0;
+        actor.Jumping |= jump;
+        const auto desired = movement.Speed * actor.MoveInput;
+        const auto horizontal = actor.Jumping && !jump ? Vector2(soldier.Velocity.X, soldier.Velocity.Y) : desired;
+        const float gravity = Gravity * movement.GravityScale;
+        const float vertical_move = jump ? TickSeconds * movement.JumpSpeed :
+            TickSeconds * (actor.VerticalSpeed - (soldier.Grounded ? 1.0f : 0.5f) * gravity * TickSeconds);
+        actor.VerticalSpeed = jump ? movement.JumpSpeed : actor.VerticalSpeed - gravity * TickSeconds;
+        Slide_Soldier(soldier, Vector3(TickSeconds * horizontal.X, TickSeconds * horizontal.Y, vertical_move));
 
-        const auto ground = Sweep_Solid(Oriented(Soldier_Bounds(soldier.Position)),
-            Vector3(0, 0, -GroundProbeDistance), COLLISION_TYPE_PHYSICAL);
-        soldier.Grounded = !ground.StartBad && ground.Fraction < 1.0f && ground.Normal.Z >= WalkableNormalZ;
-        if (soldier.Grounded) {
-            soldier.Position.Z -= std::max(0.0f, GroundProbeDistance * ground.Fraction - ContactClearance);
+        soldier.Grounded = false;
+        if (actor.VerticalSpeed <= 0) {
+            const auto ground = Sweep_Solid(Oriented(Soldier_Bounds(soldier.Position)),
+                Vector3(0, 0, -GroundProbeDistance), COLLISION_TYPE_PHYSICAL);
+            if (!ground.StartBad && ground.Fraction < 1.0f && ground.Normal.Z >= WalkableNormalZ) {
+                soldier.Position.Z -= std::max(0.0f, GroundProbeDistance * ground.Fraction - ContactClearance);
+                soldier.Grounded = true;
+                actor.VerticalSpeed = 0;
+                actor.Jumping = false;
+            }
+        } else if (soldier.Position.Z - previous_position.Z < vertical_move - MinMove) {
             actor.VerticalSpeed = 0;
         }
         soldier.Velocity = (soldier.Position - previous_position) / TickSeconds;
+        if (actor.Jumping && !jump) {
+            auto air_speed = Vector2(soldier.Velocity.X, soldier.Velocity.Y) + AirMoveScale * desired;
+            if (air_speed.Length2() > movement.Speed * movement.Speed) {
+                air_speed *= movement.Speed / air_speed.Length();
+            }
+            soldier.Velocity.X = air_speed.X;
+            soldier.Velocity.Y = air_speed.Y;
+        }
+        soldier.Velocity.Z = actor.VerticalSpeed;
     }
 }

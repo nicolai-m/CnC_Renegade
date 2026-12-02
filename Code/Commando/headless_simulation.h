@@ -8,6 +8,7 @@
 #include <optional>
 #include <vector>
 
+#include "headless_level.h"
 #include "matrix3d.h"
 #include "vector2.h"
 #include "vector3.h"
@@ -45,14 +46,16 @@ public:
 
     explicit HeadlessSimulation(const HeadlessCollision &collision);
 
-    bool Spawn_Soldier(int player_id, int player_type);
+    enum class SoldierPace { Run, Walk, Crouch };
+
+    bool Spawn_Soldier(int player_id, int player_type, const HeadlessLevel::SoldierMovement &movement = {});
     void Remove_Soldier(int player_id);
     const Soldier *Find_Soldier(int player_id) const;
     static AABoxClass Soldier_Bounds(const Vector3 &feet);
     const HeadlessCollision &Map_Collision() const { return Collision.get(); }
 
     // World-space movement axes in [-1, 1], held until the next input.
-    bool Set_Move_Input(int player_id, const Vector2 &direction);
+    bool Set_Move_Input(int player_id, const Vector2 &direction, SoldierPace pace = SoldierPace::Run, bool jump = false);
     void Set_Soldier_Solid(int player_id, bool solid);
     const Vehicle &Vehicle_State(std::size_t index) const { return Vehicles[index].State; }
     void Set_Vehicle_Seat(std::size_t index, std::size_t seat, int player_id, const Vector3 &position,
@@ -67,8 +70,11 @@ public:
 private:
     struct Actor {
         Soldier State;
+        HeadlessLevel::SoldierMovement Movement;
         Vector2 MoveInput{0, 0};
         float VerticalSpeed = 0;
+        bool JumpRequested = false;
+        bool Jumping = false;
         bool Seated = false;
         bool Solid = true;
     };
@@ -79,6 +85,8 @@ private:
         bool Settled = false;
         bool Active = true;
         Vector2 TiltRates{0, 0}; // Roll and pitch rates.
+        std::size_t Gear = 0;
+        float ShiftRemaining = 0;
     };
 
     OBBoxClass Vehicle_Box(std::size_t index, const Matrix3D &pose) const;
@@ -88,6 +96,7 @@ private:
         std::optional<std::size_t> driver_vehicle = std::nullopt) const;
     std::optional<Matrix3D> Find_Vehicle_Ground(std::size_t index, Matrix3D pose, float drop) const;
     void Tick_Aircraft(std::size_t index, VehicleActor &actor);
+    float Step_Ground_Drive(std::size_t index, VehicleActor &actor);
     Matrix3D Step_Ground_Suspension(std::size_t index, VehicleActor &actor, const Matrix3D &ground,
         float raised_height, const Vector3 &previous_velocity, float yaw_rate);
     void Tick_Vehicle(std::size_t index, VehicleActor &actor);

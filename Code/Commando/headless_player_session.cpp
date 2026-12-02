@@ -41,6 +41,8 @@ constexpr UINT HumanSubStateBits = 9;
 constexpr double PositionResolution = 0.2;
 constexpr ULONG FirePrimary = 1u << (ControlClass::BOOLEAN_WEAPON_FIRE_PRIMARY - ControlClass::BOOLEAN_CONTINUOUS_FIRST);
 constexpr ULONG FireSecondary = 1u << (ControlClass::BOOLEAN_WEAPON_FIRE_SECONDARY - ControlClass::BOOLEAN_CONTINUOUS_FIRST);
+constexpr ULONG Walk = 1u << (ControlClass::BOOLEAN_WALK - ControlClass::BOOLEAN_CONTINUOUS_FIRST);
+constexpr ULONG Crouch = 1u << (ControlClass::BOOLEAN_CROUCH - ControlClass::BOOLEAN_CONTINUOUS_FIRST);
 constexpr float InstantBulletSpeed = 400.0f; // BulletManager::Create_Bullet.
 constexpr float HomingAimTolerance = 0.25f; // The client's reticle position is quantized.
 constexpr std::size_t MaxActiveBullets = 4096;
@@ -119,7 +121,7 @@ bool HeadlessPlayerSession::Attach_Player(int peer_id, int player_type, int sold
         !Connection.Get_Remote_Host(peer_id) || soldier_object_id <= 0 ||
         std::any_of(Peers.begin(), Peers.end(), [=](const auto &entry) {
             return entry.second.SoldierObject == soldier_object_id;
-        }) || !Simulation.Spawn_Soldier(peer_id, player_type)) {
+        }) || !Simulation.Spawn_Soldier(peer_id, player_type, preset.Movement)) {
         return false;
     }
     const auto &soldier = *Simulation.Find_Soldier(peer_id);
@@ -191,6 +193,7 @@ void HeadlessPlayerSession::Set_Player_Loading(int peer_id, bool loading)
             peer.MoveAxes.Set(0, 0);
             peer.InputRemaining = {};
             peer.FireControls = 0;
+            peer.MovementControls = 0;
             peer.ReloadRequested = false;
             peer.DetonateRemoteCharges = false;
             Simulation.Set_Move_Input(peer_id, peer.MoveAxes);
@@ -457,6 +460,7 @@ bool HeadlessPlayerSession::Read_Control(cPacket &packet, int peer_id, Peer &pee
     ULONG bits;
     packet.Get_Bits(bits, ControlClass::NUM_BOOLEAN_CONTINUOUS);
     const auto fire_controls = bits & (FirePrimary | FireSecondary);
+    const auto movement_controls = bits & (Walk | Crouch);
     std::array<float, ControlClass::ANALOG_CONTROL_COUNT> analog;
     for (auto &value : analog) {
         packet.Get_Bits(bits, AnalogEncoder.Get_Bit_Precision());
@@ -510,10 +514,13 @@ bool HeadlessPlayerSession::Read_Control(cPacket &packet, int peer_id, Peer &pee
     }
     peer.Target = Simulation.Find_Soldier(peer_id)->Position + relative_target;
     peer.MoveAxes.Set(analog[ControlClass::ANALOG_MOVE_FORWARD], analog[ControlClass::ANALOG_MOVE_LEFT]);
+    peer.MovementControls = movement_controls;
     const auto world_move = peer.MoveAxes.X * peer.Forward + peer.MoveAxes.Y * Left_Of(peer.Forward);
+    using Pace = HeadlessSimulation::SoldierPace;
+    const auto pace = movement_controls & Crouch ? Pace::Crouch : (movement_controls & Walk ? Pace::Walk : Pace::Run);
     // Rotation and floating-point rounding can put one component just outside the input range.
     Simulation.Set_Move_Input(peer_id, Vector2(std::clamp(world_move.X, -1.0f, 1.0f),
-        std::clamp(world_move.Y, -1.0f, 1.0f)));
+        std::clamp(world_move.Y, -1.0f, 1.0f)), pace, (one_time & (1u << ControlClass::BOOLEAN_JUMP)) != 0);
     peer.InputRemaining = InputTimeout;
     const auto previous_slot = peer.WeaponSlot;
     Select_Weapon(peer, one_time);
@@ -580,6 +587,7 @@ bool HeadlessPlayerSession::Use_Vehicle(int peer_id, Peer &peer)
         peer.Vehicle = index;
         peer.MoveAxes.Set(0, 0);
         peer.FireControls = 0;
+        peer.MovementControls = 0;
         peer.ReloadRequested = false;
         peer.DetonateRemoteCharges = false;
         peer.InputRemaining = {};
@@ -613,6 +621,7 @@ bool HeadlessPlayerSession::Release_Occupant(int peer_id, Peer &peer, VehicleExi
     peer.Vehicle.reset();
     peer.InputRemaining = {};
     peer.FireControls = 0;
+    peer.MovementControls = 0;
     peer.ReloadRequested = false;
     peer.Target = feet + Vector3(peer.Forward.X, peer.Forward.Y, SoldierEyeHeight);
     Simulation.Set_Vehicle_Seat(index, seat, 0, feet, !destroyed);
@@ -1449,6 +1458,7 @@ void HeadlessPlayerSession::Apply_Soldier_Damage(int player_id, Peer &peer, cons
     if (fatal) {
         peer.MoveAxes.Set(0, 0);
         peer.FireControls = 0;
+        peer.MovementControls = 0;
         peer.InputRemaining = {};
         peer.ReloadRequested = false;
         Simulation.Set_Move_Input(player_id, peer.MoveAxes);
@@ -1958,6 +1968,7 @@ void HeadlessPlayerSession::Advance(HeadlessSimulation::Clock::duration elapsed)
             if (peer.InputRemaining == Duration::zero()) {
                 peer.MoveAxes.Set(0, 0);
                 peer.FireControls = 0;
+                peer.MovementControls = 0;
                 peer.ReloadRequested = false;
                 if (!peer.Vehicle) {
                     Simulation.Set_Move_Input(id, peer.MoveAxes);
@@ -2254,7 +2265,8 @@ void HeadlessPlayerSession::Write_Frequent(cPacket &packet, int peer_id, const P
     if (peer.SpecialDamage) {
         packet.Add(static_cast<int>(peer.SpecialDamage->Rule->Mode));
     }
-    Write_Smart_Frequent(packet, peer.Target, fire_controls, Vector3(peer.MoveAxes.X, peer.MoveAxes.Y, 0));
+    Write_Smart_Frequent(packet, peer.Target, fire_controls | peer.MovementControls,
+        Vector3(peer.MoveAxes.X, peer.MoveAxes.Y, 0));
 }
 
 void HeadlessPlayerSession::Write_Smart_Frequent(cPacket &packet, const Vector3 &target, ULONG controls,

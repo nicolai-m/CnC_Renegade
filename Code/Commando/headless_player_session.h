@@ -87,6 +87,7 @@ private:
         std::vector<HeadlessSpawnWeapon> Weapons;
         int WeaponSlot = 0; // Slot zero is holstered, as in WeaponBagClass.
         ULONG FireControls = 0;
+        ULONG MovementControls = 0;
         bool ReloadRequested = false;
         bool DetonateRemoteCharges = false;
         WeaponCycle WeaponAction{WeaponState::Switching, WeaponSwitchSeconds};

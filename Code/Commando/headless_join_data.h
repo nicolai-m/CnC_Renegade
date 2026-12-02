@@ -104,6 +104,7 @@ struct HeadlessSoldierPreset {
     float BullseyeHeight = 1.2f;
     float HealthMax = 0;
     float ShieldMax = 0;
+    HeadlessLevel::SoldierMovement Movement;
 };
 
 struct HeadlessDamageRule {

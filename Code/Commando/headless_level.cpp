@@ -53,6 +53,11 @@ constexpr uint32 VehicleObjectVariables = 923991633;
 constexpr uint32 VtolDefinitionVariables = 408000937;
 constexpr uint32 VehiclePhysicsVariables = 405001520;
 constexpr uint32 MoveablePhysicsVariables = 0x04486001;
+constexpr uint32 RigidBodyPhysicsVariables = 0x01106651;
+constexpr uint32 MotorVehicleVariables = 0x00516001;
+constexpr uint32 WheeledMotorVehicleParent = 0x00990066;
+constexpr uint32 WheeledVehicleVariables = 0x00990067;
+constexpr uint32 TrackedVehicleVariables = 0406001455;
 constexpr uint32 TransitionVariables = 0x11051106;
 
 // PhysicsSceneClass and AABTreeCullSystemClass chunk IDs.
@@ -142,6 +147,7 @@ constexpr uint32 DefenseDefinitionVariables = 7311607;
 struct VehiclePhysicsDefinition {
     HeadlessLevel::AircraftAttitude Attitude;
     HeadlessLevel::GroundSuspension Suspension;
+    HeadlessLevel::GroundDrive Drive;
 };
 
 struct MapDefinitions {
@@ -153,11 +159,12 @@ struct MapDefinitions {
 };
 
 void Read_Vehicle_Physics_Definition(LevelReader &reader, int &definition_id, VehiclePhysicsDefinition &physics,
-    int depth = 0)
+    uint32 parent, int depth = 0)
 {
     reader.Require(depth < 24, "Vehicle physics definition chunks are nested too deeply");
     auto &attitude = physics.Attitude;
     auto &suspension = physics.Suspension;
+    auto &drive = physics.Drive;
     reader.Each_Chunk([&](uint32 part) {
         if (part == DefinitionVariables) {
             reader.Each_Micro([&](uint32 field) {
@@ -182,6 +189,7 @@ void Read_Vehicle_Physics_Definition(LevelReader &reader, int &definition_id, Ve
                 case 0: suspension.Spring = reader.Value<float>(); break;
                 case 1: suspension.Damping = reader.Value<float>(); break;
                 case 2: suspension.Travel = reader.Value<float>(); break;
+                case 3: drive.TractionMultiplier = reader.Value<float>(); break;
                 case 4: suspension.MomentArm = reader.Value<float>(); break;
                 case 7: suspension.Fake = reader.Value<uint8>() != 0; break;
                 }
@@ -194,8 +202,36 @@ void Read_Vehicle_Physics_Definition(LevelReader &reader, int &definition_id, Ve
                     suspension.GravityScale = reader.Value<float>();
                 }
             });
+        } else if (part == MotorVehicleVariables &&
+            (parent == WheeledMotorVehicleParent || parent == PHYSICS_CHUNKID_MOTORVEHICLEDEF)) {
+            reader.Each_Micro([&](uint32 field) {
+                if (field >= 3 && field <= 8) {
+                    drive.GearRatios[field - 3] = reader.Value<float>();
+                }
+                switch (field) {
+                case 0: drive.EngineTorque = reader.Value<float>(); break;
+                case 1: drive.TorqueTable = reader.Read_String(); break;
+                case 2: drive.GearCount = reader.Value<sint32>(); break;
+                case 9: drive.FinalDrive = reader.Value<float>(); break;
+                case 13: drive.ShiftUpRpm = reader.Value<float>(); break;
+                case 14: drive.ShiftDownRpm = reader.Value<float>(); break;
+                }
+            });
+        } else if (part == TrackedVehicleVariables || part == WheeledVehicleVariables ||
+            part == RigidBodyPhysicsVariables) {
+            reader.Each_Micro([&](uint32 field) {
+                if (part == TrackedVehicleVariables && field == 0) {
+                    drive.EngineTorque = reader.Value<float>();
+                } else if (part == TrackedVehicleVariables && field == 3) {
+                    drive.TrackTurnTorqueScale = reader.Value<float>();
+                } else if (part == WheeledVehicleVariables && field == 0) {
+                    drive.SteeringLimit = reader.Value<float>();
+                } else if (part == RigidBodyPhysicsVariables && field == 0) {
+                    drive.Drag = reader.Value<float>();
+                }
+            });
         } else if (reader.Has_Children()) {
-            Read_Vehicle_Physics_Definition(reader, definition_id, physics, depth + 1);
+            Read_Vehicle_Physics_Definition(reader, definition_id, physics, part, depth + 1);
         }
     });
 }
@@ -320,7 +356,7 @@ void Load_Map_Definitions(const GameDataFile &data, MapDefinitions &definitions)
                     id == PHYSICS_CHUNKID_MOTORCYCLEDEF || id == PHYSICS_CHUNKID_VEHICLEPHYSDEF) {
                     int definition_id = 0;
                     VehiclePhysicsDefinition physics;
-                    reader.In_Chunk(FactoryData, [&] { Read_Vehicle_Physics_Definition(reader, definition_id, physics); });
+                    reader.In_Chunk(FactoryData, [&] { Read_Vehicle_Physics_Definition(reader, definition_id, physics, id); });
                     reader.Require(definition_id > 0, "Vehicle physics definition is missing its ID");
                     definitions.Physics[definition_id] = physics;
                     return;
@@ -876,6 +912,18 @@ void HeadlessLevel::Load_Dynamic(const GameDataFile &data, const GameDataFile &d
                     std::isfinite(suspension.MomentArm), "Invalid ground vehicle suspension");
                 if (!suspension.Fake && suspension.Spring > 0 && suspension.Travel > 0) {
                     vehicle.Suspension = suspension;
+                    const auto &drive = physics_definition->second.Drive;
+                    reader.Require(nonnegative(drive.EngineTorque) && nonnegative(drive.Drag) &&
+                        nonnegative(drive.TractionMultiplier) && nonnegative(drive.SteeringLimit) &&
+                        drive.SteeringLimit <= WWMATH_PI / 2 && nonnegative(drive.TrackTurnTorqueScale) &&
+                        drive.TrackTurnTorqueScale <= 1 && drive.GearCount > 0 &&
+                        drive.GearCount <= static_cast<int>(drive.GearRatios.size()) &&
+                        nonnegative(drive.ShiftDownRpm) && nonnegative(drive.ShiftUpRpm) &&
+                        std::isfinite(drive.FinalDrive) && drive.FinalDrive > 0 &&
+                        std::all_of(drive.GearRatios.begin(), drive.GearRatios.begin() + drive.GearCount,
+                            [](float ratio) { return std::isfinite(ratio) && ratio > 0; }),
+                        "Invalid ground vehicle drivetrain");
+                    vehicle.Drive = drive;
                 }
             }
             if (vehicle.UsesVehiclePhysics) {

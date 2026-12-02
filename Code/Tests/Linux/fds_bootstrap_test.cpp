@@ -192,7 +192,7 @@ std::string Collision_Data(uint32 last_vertex = 2, bool with_vehicle = false, bo
             std::strcpy(car.HierarchyName, "fixture_weapon");
             W3dHierarchyStruct joints{};
             joints.Version = W3D_MAKE_VERSION(4, 1);
-            joints.NumPivots = with_suspension ? 10 : 5;
+            joints.NumPivots = with_suspension ? 14 : 5;
             std::strcpy(joints.Name, car.HierarchyName);
             std::vector<W3dPivotStruct> weapon(joints.NumPivots);
             const auto pivot = [&](std::size_t index, const char *name, uint32 parent, W3dVectorStruct translation) {
@@ -212,6 +212,10 @@ std::string Collision_Data(uint32 last_vertex = 2, bool with_vehicle = false, bo
                 pivot(7, "WheelP03ES", 0, {0.42f, -0.24f, -0.22f});
                 pivot(8, "WheelP04E", 0, {-0.42f, -0.24f, -0.22f});
                 pivot(9, "WheelP05F", 0, {0, 0, -0.9f});
+                pivot(10, "WheelC01", 0, {0.42f, 0.24f, -0.47f});
+                pivot(11, "WheelC02", 0, {-0.42f, 0.24f, -0.47f});
+                pivot(12, "WheelC03", 0, {0.42f, -0.24f, -0.47f});
+                pivot(13, "WheelC04", 0, {-0.42f, -0.24f, -0.47f});
             }
             std::string pivot_records;
             for (const auto &entry : weapon) {
@@ -443,6 +447,34 @@ void Check_Soldier_Simulation(const HeadlessCollision &collision)
     }
     Check(nod.Position.Y < -0.5f && nod.Position.Z < -0.05f && !nod.Grounded,
         "A soldier who walks off the terrain should fall");
+
+    HeadlessSimulation movement(collision);
+    Check(movement.Spawn_Soldier(1, PLAYERTYPE_NOD, {6, 3, 1, 0.5f, 0.25f}),
+        "Could not spawn a soldier with authored movement settings");
+    const auto &soldier = *movement.Find_Soldier(1);
+    using Pace = HeadlessSimulation::SoldierPace;
+    movement.Set_Move_Input(1, Vector2(1, 0), Pace::Run);
+    movement.Advance(20ms);
+    Check(std::abs(soldier.Velocity.X - 6) < 0.0001f, "The soldier ignored the preset run speed");
+    movement.Set_Move_Input(1, Vector2(1, 0), Pace::Walk);
+    movement.Advance(20ms);
+    Check(std::abs(soldier.Velocity.X - 3) < 0.0001f, "Walking did not use the global speed factor");
+    movement.Set_Move_Input(1, Vector2(1, 0), Pace::Crouch);
+    movement.Advance(20ms);
+    Check(std::abs(soldier.Velocity.X - 1.5f) < 0.0001f, "Crouching did not use the global speed factor");
+    const auto start = soldier.Position;
+    movement.Set_Move_Input(1, Vector2(0, 0), Pace::Run, true);
+    movement.Set_Move_Input(1, Vector2(0, 0)); // A newer continuous update must not discard the jump.
+    movement.Advance(20ms);
+    Check(!soldier.Grounded && soldier.Position.Z > start.Z && std::abs(soldier.Velocity.Z - 3) < 0.0001f,
+        "The one-shot jump did not launch the soldier at its preset speed");
+    movement.Set_Move_Input(1, Vector2(0, 0), Pace::Run, true);
+    for (int tick = 0; tick < 40; ++tick) {
+        movement.Advance(20ms);
+    }
+    Check(soldier.Grounded && std::abs(soldier.Position.Z - start.Z) < 0.001f && soldier.Velocity.Z == 0,
+        "An airborne jump request was replayed after landing (z " + std::to_string(soldier.Position.Z) +
+            " from " + std::to_string(start.Z) + ", vertical speed " + std::to_string(soldier.Velocity.Z) + ")");
 }
 
 enum class VehicleArmament { None, Standard, Burst, Piercing, SpecialDamage, SpecialDamageImmune, Turret, Obelisk };
@@ -477,7 +509,8 @@ std::string Definitions(bool with_repair_weapon = false, VehicleArmament vehicle
     };
     auto physics = [](sint32 id, const char (&model)[18]) {
         return Chunk(0x20501, Chunk(0x00100101, Chunk(0x100, Micro(1, id), false) +
-            Chunk(0x055ffe08, Micro(1, model), false)));
+            Chunk(0x055ffe08, Micro(1, model), false) +
+            Chunk(0x00516000, Chunk(0x04486001, Micro(0, 4.0f), false))));
     };
     auto weapon = [](sint32 id, sint32 clip, sint32 reserve, float key, sint32 style,
                       sint32 primary = 640, sint32 secondary = 641) {
@@ -525,6 +558,9 @@ std::string Definitions(bool with_repair_weapon = false, VehicleArmament vehicle
     const auto suspension_physics = Chunk(CHUNKID_WWPHYS_BEGIN + 0x509, Chunk(0x00100101,
         Chunk(0x100, Micro(1, sint32{504}), false) +
         Chunk(0x04486001, Micro(0, 200.0f) + Micro(1, 1.2f), false) +
+        Chunk(0x00990066, Chunk(0x00516001, Micro(0, 900.0f) + Micro(2, sint32{1}) +
+            Micro(3, 2.0f) + Micro(9, 1.0f), false)) +
+        Chunk(0x01106651, Micro(0, 6.0f), false) +
         Chunk(405001520, Micro(0, 3000.0f) + Micro(1, 350.0f) + Micro(2, 0.50f) + Micro(4, 0.07f), false)));
     const auto charge_ammo = Chunk(CHUNKID_AMMO_DEF, Chunk(0x00100101,
         Chunk(1206091430, Chunk(0x100, Micro(1, sint32{642}), false)) +
@@ -2116,8 +2152,12 @@ void Check_Ground_Suspension(const HeadlessCollision &collision)
         definition.Suspension->Travel == 0.50f && definition.Suspension->MomentArm == 0.07f,
         "Ground vehicle did not load the saved suspension physics definition");
     const auto &springs = collision.Vehicle_Springs(0);
-    Check(springs.size() == 4 && springs.front().Get_Translation() == Vector3(0.42f, 0.24f, -0.22f),
+    Check(springs.size() == 4 && springs.front().Transform.Get_Translation() == Vector3(0.42f, 0.24f, -0.22f),
         "Ground suspension lost its W3D spring pivots or loaded a fake wheel");
+    Check(definition.Drive.EngineTorque == 900 && definition.Drive.Drag == 6 &&
+        definition.Drive.GearCount == 1 && definition.Drive.GearRatios.front() == 2 &&
+        springs.front().Driven && std::abs(springs.front().Radius - 0.25f) < 0.0001f,
+        "The original ground drivetrain or wheel radius was not loaded");
 
     HeadlessSimulation simulation(collision);
     Check(simulation.Spawn_Soldier(1, PLAYERTYPE_NOD), "Could not spawn the suspension test driver");
@@ -2148,6 +2188,15 @@ void Check_Ground_Suspension(const HeadlessCollision &collision)
     const auto &hull = simulation.Vehicle_Bounds(0);
     Check(!collision.Sweep_Box(hull, Vector3(0, 0, 0), COLLISION_TYPE_VEHICLE | COLLISION_TYPE_PHYSICAL),
         "The rotated suspension hull penetrated the incline");
+    const float speed = vehicle.Velocity.X;
+    simulation.Set_Vehicle_Input(0, Vector3(0, 0, 0));
+    advance(4);
+    const float coasting = vehicle.Velocity.X;
+    Check(coasting > 0.9f * speed && coasting < speed, "Releasing the accelerator should allow the car to coast");
+    simulation.Set_Vehicle_Input(0, Vector3(-1, 0, 0));
+    advance(4);
+    Check(vehicle.Velocity.X > 0 && vehicle.Velocity.X < coasting - 0.1f,
+        "Opposite throttle should brake the car before engaging reverse");
 }
 
 bool Has_Combat_Counts(const Join_Client_State &client, int killer, int victim, int killer_team, int victim_team)

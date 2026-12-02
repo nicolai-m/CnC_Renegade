@@ -26,8 +26,11 @@ constexpr uint32 DefinitionObjects = 0x101;
 constexpr uint32 FactoryData = 0x00100101;
 constexpr uint32 DefinitionIdentity = 0x100;
 constexpr uint32 HumanPhysicsFactory = 0x20501;
+constexpr uint32 HumanPhysicsParent = 0x00516000;
 constexpr uint32 PhysicsModelVariables = 0x055ffe08;
 constexpr uint32 ArmedPhysicalParent = 418001829;
+constexpr uint32 SoldierVariables = 909991657;
+constexpr uint32 GlobalSettingsVariables = 803001813;
 constexpr uint32 ArmedVariables = 418001830;
 constexpr uint32 PhysicalVariables = 909991657;
 constexpr uint32 DefenseVariables = 7311607;
@@ -68,6 +71,12 @@ struct Record {
     std::vector<std::string> SpawnPowerups;
     float ThrowSpeed = 5;
     float GravityScale = 1;
+};
+
+struct HumanPhysics {
+    std::string Model;
+    float Speed;
+    float GravityScale;
 };
 
 struct WeaponDefinition {
@@ -148,7 +157,7 @@ float Read_Defense_Value(BoundedChunkReader &reader)
     return value;
 }
 
-void Read_Record(BoundedChunkReader &reader, Record &record, uint32 parent, unsigned depth = 0)
+void Read_Record(BoundedChunkReader &reader, Record &record, uint32 parent, bool soldier_definition, unsigned depth = 0)
 {
     reader.Require(depth < 20, "Game object definition is nested too deeply");
     reader.Each_Chunk([&](uint32 id) {
@@ -183,6 +192,12 @@ void Read_Record(BoundedChunkReader &reader, Record &record, uint32 parent, unsi
                     record.Soldier.BullseyeHeight = height;
                 }
             });
+        } else if (id == SoldierVariables && parent == FactoryData && soldier_definition) {
+            reader.Each_Micro([&](uint32 field) {
+                if (field == 2) {
+                    record.Soldier.Movement.JumpSpeed = reader.Value<float>();
+                }
+            });
         } else if (id == DefenseVariables) {
             reader.Each_Micro([&](uint32 field) {
                 if (field == 0) {
@@ -213,6 +228,13 @@ void Read_Record(BoundedChunkReader &reader, Record &record, uint32 parent, unsi
                     record.Soldier.Model = Model_Name(reader.Read_String());
                 }
             });
+        } else if (id == MoveablePhysicsVariables && parent == HumanPhysicsParent) {
+            // Phys3Def and its MoveablePhysDef parent use the same chunk number.
+            reader.Each_Micro([&](uint32 field) {
+                if (field == 0) {
+                    record.Soldier.Movement.Speed = reader.Value<float>();
+                }
+            });
         } else if (id == TossedChargeVariables || id == MoveablePhysicsVariables) {
             reader.Each_Micro([&](uint32 field) {
                 if (field == 1) {
@@ -221,7 +243,7 @@ void Read_Record(BoundedChunkReader &reader, Record &record, uint32 parent, unsi
                 }
             });
         } else if (reader.Has_Children()) {
-            Read_Record(reader, record, id, depth + 1);
+            Read_Record(reader, record, id, soldier_definition, depth + 1);
         }
     });
 }
@@ -370,14 +392,28 @@ std::array<std::string_view, 2> Soldier_Preset_Names(HeadlessSpawnCharacter char
     }
 }
 
-void Load_Presets(const GameDataFile &source, std::map<int, std::string> &physics, std::array<Record, 2> &soldiers,
-    std::map<int, Record> &vehicles, EquipmentDefinitions &equipment,
+void Load_Presets(const GameDataFile &source, std::map<int, HumanPhysics> &physics, std::array<Record, 2> &soldiers,
+    std::map<int, Record> &vehicles, EquipmentDefinitions &equipment, HeadlessLevel::SoldierMovement &global_movement,
     const std::array<std::string_view, 2> &soldier_names)
 {
     BoundedChunkReader reader(source);
     reader.In_Chunk(CHUNKID_SAVELOAD_DEFMGR, [&] {
         reader.In_Chunk(DefinitionObjects, [&] {
             reader.Each_Chunk([&](uint32 factory) {
+                if (factory == CHUNKID_GLOBAL_SETTINGS_DEF_GENERAL) {
+                    reader.In_Chunk(FactoryData, [&] {
+                        reader.In_Chunk(GlobalSettingsVariables, [&] {
+                            reader.Each_Micro([&](uint32 field) {
+                                if (field == 6) {
+                                    global_movement.WalkScale = reader.Value<float>();
+                                } else if (field == 7) {
+                                    global_movement.CrouchScale = reader.Value<float>();
+                                }
+                            });
+                        });
+                    });
+                    return;
+                }
                 if (factory == CHUNKID_WEAPON_DEF) {
                     reader.In_Chunk(FactoryData, [&] { Read_Weapon(reader, equipment); });
                     return;
@@ -405,9 +441,15 @@ void Load_Presets(const GameDataFile &source, std::map<int, std::string> &physic
                     return;
                 }
                 Record record;
-                reader.In_Chunk(FactoryData, [&] { Read_Record(reader, record, FactoryData); });
                 if (factory == HumanPhysicsFactory) {
-                    physics[record.Soldier.DefinitionId] = std::move(record.Soldier.Model);
+                    record.Soldier.Movement.Speed = 10; // Phys3DefClass default.
+                }
+                reader.In_Chunk(FactoryData, [&] {
+                    Read_Record(reader, record, FactoryData, factory == CHUNKID_GAME_OBJECT_DEF_SOLDIER);
+                });
+                if (factory == HumanPhysicsFactory) {
+                    physics[record.Soldier.DefinitionId] = {std::move(record.Soldier.Model),
+                        record.Soldier.Movement.Speed, record.GravityScale};
                 } else if (factory == CHUNKID_GAME_OBJECT_DEF_VEHICLE) {
                     vehicles[record.Soldier.DefinitionId] = std::move(record);
                 } else if (factory == PHYSICS_CHUNKID_PROJECTILEDEF) {
@@ -729,23 +771,35 @@ HeadlessJoinData Load_Headless_Join_Data(uint32 client_build, const HeadlessArmo
 
     std::array<Record, 2> soldiers;
     const auto soldier_names = Soldier_Preset_Names(character);
-    std::map<int, std::string> physics;
+    std::map<int, HumanPhysics> physics;
     std::map<int, Record> vehicles;
     EquipmentDefinitions equipment;
-    Load_Presets(definitions, physics, soldiers, vehicles, equipment, soldier_names);
+    HeadlessLevel::SoldierMovement global_movement;
+    Load_Presets(definitions, physics, soldiers, vehicles, equipment, global_movement, soldier_names);
     if (map_definitions) {
-        Load_Presets(*map_definitions, physics, soldiers, vehicles, equipment, soldier_names);
+        Load_Presets(*map_definitions, physics, soldiers, vehicles, equipment, global_movement, soldier_names);
     }
     for (std::size_t team = 0; team < soldiers.size(); ++team) {
         const auto &record = soldiers[team];
         const auto model = physics.find(record.PhysicsId);
         if (record.Soldier.DefinitionId <= 0 || record.Soldier.Health <= 0 ||
             armor.empty() ||
-            model == physics.end() || model->second.empty()) {
+            model == physics.end() || model->second.Model.empty()) {
             throw std::runtime_error("Missing or invalid soldier preset " + std::string(soldier_names[team]));
         }
         result.Soldiers[team] = record.Soldier;
-        result.Soldiers[team].Model = model->second;
+        result.Soldiers[team].Model = model->second.Model;
+        auto &movement = result.Soldiers[team].Movement;
+        movement.Speed = model->second.Speed;
+        movement.GravityScale = model->second.GravityScale;
+        movement.WalkScale = global_movement.WalkScale;
+        movement.CrouchScale = global_movement.CrouchScale;
+        for (const float value : {movement.Speed, movement.GravityScale, movement.JumpSpeed,
+                 movement.WalkScale, movement.CrouchScale}) {
+            if (!std::isfinite(value) || value < 0) {
+                throw std::runtime_error("Invalid soldier movement preset " + std::string(soldier_names[team]));
+            }
+        }
         result.Soldiers[team].Skin = Headless_Armor_Index(armor, record.SkinSaveId);
         result.Soldiers[team].ShieldType = Headless_Armor_Index(armor, record.ShieldSaveId);
         Load_Starting_Weapons(record, equipment, armor, result.Soldiers[team]);
